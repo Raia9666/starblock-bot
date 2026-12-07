@@ -52,8 +52,8 @@ TOPUP_CHANNEL_ID = 1571835861677641748
 SUPPORT_CHANNEL_ID = 1571818022396498000
 ADMIN_ROLE_ID = 1578049931627724800
 
-VOICE_PANEL_CHANNEL_ID = 1579308459026026516
-VOICE_CATEGORY_ID = 1572584362392682547
+VOICE_PANEL_CHANNEL_ID = 1579602941747269632
+VOICE_CATEGORY_ID = 1571818751576506369
 VOICE_LOG_CHANNEL_ID = 0
 ROOM_NOTICE_DELETE_SECONDS = 10
 MAX_VOICE_ROOMS_PER_USER = 2
@@ -132,7 +132,7 @@ RANK_BADGE_THEME = {
         "medal_inner": "#CA8A04",
         "ribbon": "#D97706",
         "ribbon_edge": "#FEF08A",
-        "scale": 1.08,
+        "scale": 1.06,
     },
     2: {
         "outer_dark": "#1E3A5F",
@@ -157,9 +157,9 @@ RANK_BADGE_THEME = {
 }
 
 VISUAL_SLOTS = [
-    {"rank_target": 2, "x": 0.21, "y": 0.48, "name_y": 0.715, "amt_y": 0.765},
-    {"rank_target": 1, "x": 0.50, "y": 0.47, "name_y": 0.715, "amt_y": 0.765},
-    {"rank_target": 3, "x": 0.79, "y": 0.48, "name_y": 0.715, "amt_y": 0.765},
+    {"rank_target": 2, "x": 0.21, "y": 0.48, "name_y": 0.725, "amt_y": 0.785},
+    {"rank_target": 1, "x": 0.50, "y": 0.47, "name_y": 0.725, "amt_y": 0.785},
+    {"rank_target": 3, "x": 0.79, "y": 0.48, "name_y": 0.725, "amt_y": 0.785},
 ]
 
 THAI_FONT_CANDIDATES = [
@@ -1368,25 +1368,25 @@ def make_circular_avatar(avatar_bytes: bytes | None, size: int) -> Image.Image:
 
 def draw_rank_badge(draw: ImageDraw.ImageDraw, bx: float, by: float, radius: float, rank_num: int, theme: dict[str, Any]):
     rib_top = by + radius * 0.35
-    rib_bot = by + radius * 2.15
-    rib_notch = rib_bot - radius * 0.42
+    rib_bot = by + radius * 2.05
+    rib_notch = rib_bot - radius * 0.4
 
     left_rib = [
-        (bx - radius * 0.78, rib_top),
+        (bx - radius * 0.72, rib_top),
         (bx - radius * 0.04, rib_top),
         (bx - radius * 0.12, rib_bot),
-        (bx - radius * 0.48, rib_notch),
-        (bx - radius * 0.92, rib_bot),
+        (bx - radius * 0.45, rib_notch),
+        (bx - radius * 0.85, rib_bot),
     ]
     right_rib = [
         (bx + radius * 0.04, rib_top),
-        (bx + radius * 0.78, rib_top),
-        (bx + radius * 0.92, rib_bot),
-        (bx + radius * 0.48, rib_notch),
+        (bx + radius * 0.72, rib_top),
+        (bx + radius * 0.85, rib_bot),
+        (bx + radius * 0.45, rib_notch),
         (bx + radius * 0.12, rib_bot),
     ]
-    left_shadow = [(x - 1, y + 3) for (x, y) in left_rib]
-    right_shadow = [(x + 1, y + 3) for (x, y) in right_rib]
+    left_shadow = [(x - 1, y + 2) for (x, y) in left_rib]
+    right_shadow = [(x + 1, y + 2) for (x, y) in right_rib]
     draw.polygon(left_shadow, fill=theme["outer_dark"])
     draw.polygon(right_shadow, fill=theme["outer_dark"])
 
@@ -1394,18 +1394,18 @@ def draw_rank_badge(draw: ImageDraw.ImageDraw, bx: float, by: float, radius: flo
     draw.polygon(right_rib, fill=theme["ribbon"], outline=theme["ribbon_edge"])
 
     draw.ellipse(
-        (bx - radius * 0.32, by + radius * 0.62, bx + radius * 0.32, by + radius * 1.15),
+        (bx - radius * 0.30, by + radius * 0.58, bx + radius * 0.30, by + radius * 1.08),
         fill=theme["mid_metal"],
         outline=theme["outer_dark"],
         width=2,
     )
 
-    draw.ellipse((bx - radius - 1, by - radius + 3, bx + radius + 1, by + radius + 4), fill=theme["outer_dark"])
+    draw.ellipse((bx - radius - 1, by - radius + 2, bx + radius + 1, by + radius + 3), fill=theme["outer_dark"])
     draw.ellipse((bx - radius, by - radius, bx + radius, by + radius), fill=theme["bright_metal"], outline=theme["outer_dark"], width=2)
-    inner_r = radius * 0.76
+    inner_r = radius * 0.75
     draw.ellipse((bx - inner_r, by - inner_r, bx + inner_r, by + inner_r), fill=theme["medal_bg"], outline=theme["medal_inner"], width=2)
 
-    num_font = _get_font_for_script(False, max(16, int(radius * 1.25)))
+    num_font = _get_font_for_script(False, max(14, int(radius * 1.15)))
     label = str(rank_num)
     for dx in (-1, 0, 1):
         for dy in (-1, 0, 1):
@@ -1422,17 +1422,16 @@ def build_top_overlay(
     overlay = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    base_circle_size = int(canvas_w * 0.135)
-    max_label_w = int(canvas_w * 0.22)
-    name_size = max(13, int(canvas_h * 0.036))
-    amount_size = max(12, int(canvas_h * 0.032))
+    base_circle_size = int(canvas_w * 0.130)
+    max_label_w = int(canvas_w * 0.21)
+    name_size = max(13, int(canvas_h * 0.035))
+    amount_size = max(12, int(canvas_h * 0.031))
 
     for slot in VISUAL_SLOTS:
         rank_num = slot["rank_target"]
         theme = RANK_BADGE_THEME.get(rank_num, RANK_BADGE_THEME[3])
         avatar_size = max(24, int(base_circle_size * theme["scale"]))
-        ring_thick = max(10, int(avatar_size * 0.11))
-        r0 = (avatar_size + ring_thick * 2) / 2.0
+        avatar_r = avatar_size / 2.0
 
         cx = canvas_w * slot["x"]
         cy = canvas_h * slot["y"]
@@ -1448,11 +1447,11 @@ def build_top_overlay(
             paste_y = int(round(cy - avatar_size / 2.0))
             overlay.paste(circ_av, (paste_x, paste_y), circ_av)
 
-        angle = math.radians(-30)
-        badge_dist = r0 * 1.04
+        badge_r = max(15.0, avatar_size * 0.155)
+        angle = math.radians(-38)
+        badge_dist = avatar_r + badge_r * 0.78
         bx = cx + badge_dist * math.cos(angle)
         by = cy + badge_dist * math.sin(angle)
-        badge_r = max(17.0, avatar_size * 0.175)
         draw_rank_badge(draw, bx=bx, by=by, radius=badge_r, rank_num=rank_num, theme=theme)
 
         name_cy = canvas_h * slot["name_y"]
