@@ -1,23 +1,19 @@
 import asyncio
 import base64
-import calendar
 import datetime as dt
 import json
 import logging
-import math
 import os
 import random
 import re
 import sqlite3
 import time
 from collections import defaultdict, deque
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import discord
 from discord import app_commands
-from PIL import Image, ImageDraw, ImageFont, ImageSequence
 
 TOKEN = os.getenv("TOKEN", "").strip()
 
@@ -40,7 +36,6 @@ APP_ID = extract_app_id_from_token(TOKEN)
 # Channel, Role, and Feature Configuration
 # ==========================================
 COMMAND_LOG_CHANNEL_ID = 1571820453180211260
-TOP_DONATOR_CHANNEL_ID = 1578289876695130255
 INTRO_CHANNEL_ID = 1579576431539789834
 
 TOPUP_LOG_CHANNEL_ID = 1577719763851939901
@@ -114,75 +109,6 @@ RANK_ROLE_IDS: dict[str, int] = {
     "rank_legend": 1578286307724107957,
     "rank_starlord": 1578286400560701471,
 }
-
-DOWNLOAD_DIR = "."
-TEMPLATE_PATH = os.path.join(DOWNLOAD_DIR, "template.gif")
-OUTPUT_PATH = os.path.join(DOWNLOAD_DIR, "result.gif")
-
-MAX_DISCORD_GIF_BYTES = 10 * 1024 * 1024
-MAX_GIF_WIDTH = 640
-MAX_GIF_FRAMES = 45
-
-RANK_BADGE_THEME = {
-    1: {
-        "outer_dark": "#78350F",
-        "mid_metal": "#F59E0B",
-        "bright_metal": "#FDE047",
-        "medal_bg": "#FACC15",
-        "medal_inner": "#CA8A04",
-        "ribbon": "#D97706",
-        "ribbon_edge": "#FEF08A",
-        "scale": 1.06,
-    },
-    2: {
-        "outer_dark": "#1E3A5F",
-        "mid_metal": "#60A5FA",
-        "bright_metal": "#BAE6FD",
-        "medal_bg": "#93C5FD",
-        "medal_inner": "#3B82F6",
-        "ribbon": "#3B82F6",
-        "ribbon_edge": "#E0F2FE",
-        "scale": 1.0,
-    },
-    3: {
-        "outer_dark": "#431407",
-        "mid_metal": "#C2410C",
-        "bright_metal": "#FB923C",
-        "medal_bg": "#EA580C",
-        "medal_inner": "#9A3412",
-        "ribbon": "#B45309",
-        "ribbon_edge": "#FED7AA",
-        "scale": 1.0,
-    },
-}
-
-VISUAL_SLOTS = [
-    {"rank_target": 2, "x": 0.21, "y": 0.48, "name_y": 0.725, "amt_y": 0.785},
-    {"rank_target": 1, "x": 0.50, "y": 0.47, "name_y": 0.725, "amt_y": 0.785},
-    {"rank_target": 3, "x": 0.79, "y": 0.48, "name_y": 0.725, "amt_y": 0.785},
-]
-
-THAI_FONT_CANDIDATES = [
-    os.path.join(DOWNLOAD_DIR, "Kanit-Bold.ttf"),
-    os.path.join(DOWNLOAD_DIR, "NotoSansThai-Bold.ttf"),
-    os.path.join(DOWNLOAD_DIR, "Sarabun-Bold.ttf"),
-    os.path.join(DOWNLOAD_DIR, "thai_font.ttf"),
-    "/usr/share/fonts/truetype/noto/NotoSansThai-Bold.ttf",
-    "/usr/share/fonts/opentype/noto/NotoSansThai-Bold.ttf",
-    "/system/fonts/NotoSansThai-Bold.ttf",
-    "/system/fonts/NotoSansThai-Regular.ttf",
-    "/system/fonts/NotoSansThaiUI-Bold.ttf",
-]
-
-LATIN_FONT_CANDIDATES = [
-    os.path.join(DOWNLOAD_DIR, "Kanit-Bold.ttf"),
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/system/fonts/Roboto-Bold.ttf",
-    "/system/fonts/Roboto-Regular.ttf",
-    "/system/fonts/DroidSans-Bold.ttf",
-    "/system/fonts/DroidSans.ttf",
-]
 
 STAFF_ROLE_ID = 1571831874559418428
 NO_VOTE_ROLE_IDS: frozenset[int] = frozenset({
@@ -387,7 +313,6 @@ user_spam_strikes: dict[tuple[int, int], int] = defaultdict(int)
 
 user_locks: dict[int, asyncio.Lock] = {}
 active_tickets: dict[int, dict] = {}
-top_board_lock = asyncio.Lock()
 
 
 def is_admin(member: discord.abc.User) -> bool:
@@ -1198,339 +1123,6 @@ async def handle_anti_spam(client: discord.Client, message: discord.Message) -> 
 
 
 # ==========================================
-# Top Donator GIF Renderer
-# ==========================================
-_font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
-_thai_font_path: str | None = None
-_latin_font_path: str | None = None
-
-
-def _find_first_font(candidates: list[str], sample_ch: str) -> str | None:
-    for p in candidates:
-        if os.path.exists(p):
-            try:
-                f = ImageFont.truetype(p, 24)
-                m = f.getmask(sample_ch)
-                if m.size[0] > 0 and m.size[1] > 0:
-                    return p
-            except Exception:
-                continue
-    for p in candidates:
-        if os.path.exists(p):
-            try:
-                ImageFont.truetype(p, 24)
-                return p
-            except Exception:
-                continue
-    return None
-
-
-def _ensure_fonts_ready() -> None:
-    global _thai_font_path, _latin_font_path
-    if _thai_font_path is None:
-        _thai_font_path = _find_first_font(THAI_FONT_CANDIDATES, "ก")
-    if _latin_font_path is None:
-        _latin_font_path = _find_first_font(LATIN_FONT_CANDIDATES, "1")
-
-
-def _get_font_for_script(is_thai: bool, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    _ensure_fonts_ready()
-    chosen_path = _thai_font_path if is_thai else _latin_font_path
-    if not chosen_path:
-        chosen_path = _latin_font_path or _thai_font_path
-    if not chosen_path:
-        return ImageFont.load_default()
-
-    sz = max(10, int(size))
-    key = (chosen_path, sz)
-    f = _font_cache.get(key)
-    if f is None:
-        try:
-            f = ImageFont.truetype(chosen_path, sz)
-            _font_cache[key] = f
-        except Exception:
-            return ImageFont.load_default()
-    return f
-
-
-def _is_thai_char(ch: str) -> bool:
-    code = ord(ch)
-    return 0x0E00 <= code <= 0x0E7F
-
-
-def _build_runs(text: str, size: int) -> tuple[int, list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]]]:
-    runs: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]] = []
-    total_w = 0
-
-    for ch in text:
-        if ch in (
-            "\u0E31", "\u0E34", "\u0E35", "\u0E36", "\u0E37", "\u0E38", "\u0E39", "\u0E3A",
-            "\u0E47", "\u0E48", "\u0E49", "\u0E4A", "\u0E4B", "\u0E4C", "\u0E4D", "\u0E4E",
-        ):
-            f = _get_font_for_script(True, size)
-            if runs and runs[-1][1] == f:
-                runs[-1] = (runs[-1][0] + ch, f)
-            else:
-                runs.append((ch, f))
-            continue
-
-        is_th = _is_thai_char(ch)
-        f = _get_font_for_script(is_th, size)
-        bbox = f.getbbox(ch)
-        adv = max(0, int(bbox[2] - bbox[0])) if bbox else 0
-        if adv == 0 and ch == " ":
-            adv = max(4, size // 3)
-        elif adv == 0:
-            adv = max(6, size // 2)
-
-        if runs and runs[-1][1] == f:
-            runs[-1] = (runs[-1][0] + ch, f)
-        else:
-            runs.append((ch, f))
-        total_w += adv
-
-    return total_w, runs
-
-
-def _fit_mixed_runs(
-    text: str,
-    max_width: int,
-    start_size: int,
-    min_size: int = 11,
-) -> list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]]:
-    clean = (text or "").strip() or "-"
-    size = start_size
-    while size >= min_size:
-        w, runs = _build_runs(clean, size)
-        if w <= max_width:
-            return runs
-        size -= 1
-
-    trimmed = clean
-    while len(trimmed) > 1:
-        trimmed = trimmed[:-1]
-        cand = trimmed + "…"
-        w, runs = _build_runs(cand, min_size)
-        if w <= max_width:
-            return runs
-
-    _, runs = _build_runs(trimmed, min_size)
-    return runs
-
-
-def _draw_mixed_center(
-    draw: ImageDraw.ImageDraw,
-    cx: float,
-    cy: float,
-    runs: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]],
-    fill: str,
-    outline: str = "#090D16",
-    outline_w: int = 2,
-) -> None:
-    if not runs:
-        return
-    total_w = 0
-    for seg, f in runs:
-        bbox = f.getbbox(seg)
-        total_w += max(0, int(bbox[2] - bbox[0])) if bbox else 0
-
-    cur_x = cx - total_w / 2.0
-    for seg, f in runs:
-        bbox = f.getbbox(seg)
-        seg_w = max(0, int(bbox[2] - bbox[0])) if bbox else 0
-        for dx in range(-outline_w, outline_w + 1):
-            for dy in range(-outline_w, outline_w + 1):
-                if dx != 0 or dy != 0:
-                    draw.text((cur_x + dx, cy + dy), seg, fill=outline, font=f, anchor="lm")
-        draw.text((cur_x, cy), seg, fill=fill, font=f, anchor="lm")
-        cur_x += seg_w
-
-
-def make_circular_avatar(avatar_bytes: bytes | None, size: int) -> Image.Image:
-    size = max(16, int(size))
-    if avatar_bytes:
-        try:
-            with Image.open(BytesIO(avatar_bytes)) as av:
-                av_rgba = av.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
-        except Exception:
-            av_rgba = Image.new("RGBA", (size, size), (45, 50, 72, 255))
-    else:
-        av_rgba = Image.new("RGBA", (size, size), (45, 50, 72, 255))
-
-    mask = Image.new("L", (size, size), 0)
-    mdraw = ImageDraw.Draw(mask)
-    mdraw.ellipse((0, 0, size - 1, size - 1), fill=255)
-
-    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    out.paste(av_rgba, (0, 0), mask)
-    return out
-
-
-def draw_rank_badge(draw: ImageDraw.ImageDraw, bx: float, by: float, radius: float, rank_num: int, theme: dict[str, Any]):
-    rib_top = by + radius * 0.35
-    rib_bot = by + radius * 2.05
-    rib_notch = rib_bot - radius * 0.4
-
-    left_rib = [
-        (bx - radius * 0.72, rib_top),
-        (bx - radius * 0.04, rib_top),
-        (bx - radius * 0.12, rib_bot),
-        (bx - radius * 0.45, rib_notch),
-        (bx - radius * 0.85, rib_bot),
-    ]
-    right_rib = [
-        (bx + radius * 0.04, rib_top),
-        (bx + radius * 0.72, rib_top),
-        (bx + radius * 0.85, rib_bot),
-        (bx + radius * 0.45, rib_notch),
-        (bx + radius * 0.12, rib_bot),
-    ]
-    left_shadow = [(x - 1, y + 2) for (x, y) in left_rib]
-    right_shadow = [(x + 1, y + 2) for (x, y) in right_rib]
-    draw.polygon(left_shadow, fill=theme["outer_dark"])
-    draw.polygon(right_shadow, fill=theme["outer_dark"])
-
-    draw.polygon(left_rib, fill=theme["ribbon"], outline=theme["ribbon_edge"])
-    draw.polygon(right_rib, fill=theme["ribbon"], outline=theme["ribbon_edge"])
-
-    draw.ellipse(
-        (bx - radius * 0.30, by + radius * 0.58, bx + radius * 0.30, by + radius * 1.08),
-        fill=theme["mid_metal"],
-        outline=theme["outer_dark"],
-        width=2,
-    )
-
-    draw.ellipse((bx - radius - 1, by - radius + 2, bx + radius + 1, by + radius + 3), fill=theme["outer_dark"])
-    draw.ellipse((bx - radius, by - radius, bx + radius, by + radius), fill=theme["bright_metal"], outline=theme["outer_dark"], width=2)
-    inner_r = radius * 0.75
-    draw.ellipse((bx - inner_r, by - inner_r, bx + inner_r, by + inner_r), fill=theme["medal_bg"], outline=theme["medal_inner"], width=2)
-
-    num_font = _get_font_for_script(False, max(14, int(radius * 1.15)))
-    label = str(rank_num)
-    for dx in (-1, 0, 1):
-        for dy in (-1, 0, 1):
-            if dx != 0 or dy != 0:
-                draw.text((bx + dx, by + dy), label, fill=theme["outer_dark"], font=num_font, anchor="mm")
-    draw.text((bx, by), label, fill="#FFFFFF", font=num_font, anchor="mm")
-
-
-def build_top_overlay(
-    canvas_w: int,
-    canvas_h: int,
-    rank_entries: dict[int, dict[str, Any]],
-) -> Image.Image:
-    overlay = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-
-    base_circle_size = int(canvas_w * 0.130)
-    max_label_w = int(canvas_w * 0.21)
-    name_size = max(13, int(canvas_h * 0.035))
-    amount_size = max(12, int(canvas_h * 0.031))
-
-    for slot in VISUAL_SLOTS:
-        rank_num = slot["rank_target"]
-        theme = RANK_BADGE_THEME.get(rank_num, RANK_BADGE_THEME[3])
-        avatar_size = max(24, int(base_circle_size * theme["scale"]))
-        avatar_r = avatar_size / 2.0
-
-        cx = canvas_w * slot["x"]
-        cy = canvas_h * slot["y"]
-
-        entry = rank_entries.get(rank_num)
-        av_bytes = entry.get("avatar_bytes") if entry else None
-        name_text = str(entry.get("name", "-")) if entry else "-"
-        amount_text = str(entry.get("amount_text", "0 บาท")) if entry else "0 บาท"
-
-        if av_bytes:
-            circ_av = make_circular_avatar(av_bytes, avatar_size)
-            paste_x = int(round(cx - avatar_size / 2.0))
-            paste_y = int(round(cy - avatar_size / 2.0))
-            overlay.paste(circ_av, (paste_x, paste_y), circ_av)
-
-        badge_r = max(15.0, avatar_size * 0.155)
-        angle = math.radians(-38)
-        badge_dist = avatar_r + badge_r * 0.78
-        bx = cx + badge_dist * math.cos(angle)
-        by = cy + badge_dist * math.sin(angle)
-        draw_rank_badge(draw, bx=bx, by=by, radius=badge_r, rank_num=rank_num, theme=theme)
-
-        name_cy = canvas_h * slot["name_y"]
-        amount_cy = canvas_h * slot["amt_y"]
-
-        name_runs = _fit_mixed_runs(name_text, max_label_w, name_size, min_size=11)
-        amt_runs = _fit_mixed_runs(amount_text, max_label_w, amount_size, min_size=10)
-
-        _draw_mixed_center(draw, cx, name_cy, name_runs, fill="#FFFFFF", outline="#090D16", outline_w=2)
-        _draw_mixed_center(draw, cx, amount_cy, amt_runs, fill=theme["bright_metal"], outline="#090D16", outline_w=2)
-
-    return overlay
-
-
-def _render_leaderboard_gif_sync(rank_entries: dict[int, dict[str, Any]]) -> bool:
-    if not os.path.exists(TEMPLATE_PATH):
-        logger.warning("Template GIF not found at %s", TEMPLATE_PATH)
-        return False
-
-    try:
-        _ensure_fonts_ready()
-        with Image.open(TEMPLATE_PATH) as src_gif:
-            orig_w, orig_h = src_gif.size
-            if orig_w > MAX_GIF_WIDTH:
-                scale = MAX_GIF_WIDTH / float(orig_w)
-                target_w = MAX_GIF_WIDTH
-                target_h = max(1, int(round(orig_h * scale)))
-            else:
-                target_w, target_h = orig_w, orig_h
-
-            top_layer = build_top_overlay(target_w, target_h, rank_entries)
-
-            raw_frames: list[tuple[Image.Image, int]] = []
-            default_dur = int(src_gif.info.get("duration", 80) or 80)
-
-            for frame in ImageSequence.Iterator(src_gif):
-                duration = max(20, int(frame.info.get("duration", default_dur) or default_dur))
-                rgba_frame = frame.convert("RGBA")
-                if (rgba_frame.width, rgba_frame.height) != (target_w, target_h):
-                    rgba_frame = rgba_frame.resize((target_w, target_h), Image.Resampling.BILINEAR)
-                rgb_frame = Image.alpha_composite(rgba_frame, top_layer).convert("RGB")
-                raw_frames.append((rgb_frame, duration))
-
-        if not raw_frames:
-            return False
-
-        if len(raw_frames) > MAX_GIF_FRAMES:
-            step = len(raw_frames) / float(MAX_GIF_FRAMES)
-            sampled: list[tuple[Image.Image, int]] = []
-            idx_f = 0.0
-            while int(idx_f) < len(raw_frames) and len(sampled) < MAX_GIF_FRAMES:
-                start_i = int(idx_f)
-                next_i = min(len(raw_frames), int(idx_f + step))
-                seg_dur = sum(raw_frames[k][1] for k in range(start_i, max(start_i + 1, next_i)))
-                sampled.append((raw_frames[start_i][0], max(40, seg_dur)))
-                idx_f += step
-            frames_to_save = sampled
-        else:
-            frames_to_save = raw_frames
-
-        images = [img.copy() for img, _ in frames_to_save]
-        durations = [dur for _, dur in frames_to_save]
-
-        images[0].save(
-            OUTPUT_PATH,
-            save_all=True,
-            append_images=images[1:],
-            duration=durations,
-            loop=0,
-            disposal=2,
-            optimize=True,
-        )
-        return True
-    except Exception:
-        logger.exception("Failed to render animated GIF leaderboard from %s", TEMPLATE_PATH)
-        return False
-
-
-# ==========================================
 # Staff Review Board Helpers & Views
 # ==========================================
 def load_review_data() -> dict[str, dict[str, Any]]:
@@ -1901,19 +1493,6 @@ db.execute("CREATE TABLE IF NOT EXISTS balances (user_id INTEGER PRIMARY KEY, ba
 db.execute("CREATE TABLE IF NOT EXISTS rp_balances (user_id INTEGER PRIMARY KEY, rp INTEGER NOT NULL DEFAULT 0)")
 db.execute("CREATE TABLE IF NOT EXISTS gacha_pity (user_id INTEGER PRIMARY KEY, pity_count INTEGER NOT NULL DEFAULT 0)")
 db.execute(
-    "CREATE TABLE IF NOT EXISTS topup_history ("
-    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-    "user_id INTEGER NOT NULL, "
-    "amount INTEGER NOT NULL, "
-    "month_key TEXT NOT NULL, "
-    "created_at REAL NOT NULL)"
-)
-db.execute(
-    "CREATE TABLE IF NOT EXISTS bot_state ("
-    "key TEXT PRIMARY KEY, "
-    "value TEXT NOT NULL)"
-)
-db.execute(
     "CREATE TABLE IF NOT EXISTS orders ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT, "
     "user_id INTEGER, mc_name TEXT, item_name TEXT, price INTEGER, status TEXT)"
@@ -1931,185 +1510,6 @@ db.execute(
     "last_reject_at REAL NOT NULL DEFAULT 0)"
 )
 db.commit()
-
-
-def get_bot_state(key: str, default: str = "") -> str:
-    row = db.execute("SELECT value FROM bot_state WHERE key = ?", (key,)).fetchone()
-    return str(row[0]) if row else default
-
-
-def set_bot_state(key: str, value: str) -> None:
-    db.execute(
-        "INSERT INTO bot_state (key, value) VALUES (?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = ?",
-        (key, value, value),
-    )
-    db.commit()
-
-
-def get_current_month_key() -> str:
-    return dt.datetime.now().astimezone().strftime("%Y-%m")
-
-
-def get_current_month_tag() -> str:
-    return dt.datetime.now().astimezone().strftime("%m/%Y")
-
-
-def record_topup_history(user_id: int, amount: int) -> None:
-    if amount <= 0:
-        return
-    db.execute(
-        "INSERT INTO topup_history (user_id, amount, month_key, created_at) VALUES (?, ?, ?, ?)",
-        (user_id, int(amount), get_current_month_key(), time.time()),
-    )
-    db.commit()
-
-
-def reset_user_topup_history(user_id: int, month_key: str | None = None) -> None:
-    if month_key:
-        db.execute("DELETE FROM topup_history WHERE user_id = ? AND month_key = ?", (user_id, month_key))
-    else:
-        db.execute("DELETE FROM topup_history WHERE user_id = ?", (user_id,))
-    db.commit()
-
-
-def get_monthly_top_donators(month_key: str, limit: int = 3) -> list[tuple[int, int]]:
-    rows = db.execute(
-        "SELECT user_id, SUM(amount) AS total_amt "
-        "FROM topup_history "
-        "WHERE month_key = ? AND amount > 0 "
-        "GROUP BY user_id "
-        "ORDER BY total_amt DESC, user_id ASC "
-        "LIMIT ?",
-        (month_key, limit),
-    ).fetchall()
-    return [(int(r[0]), int(r[1])) for r in rows if r[1] and int(r[1]) > 0]
-
-
-async def fetch_rank_entries(
-    client: discord.Client,
-    guild: discord.Guild | None,
-    top_entries: list[tuple[int, int]],
-) -> dict[int, dict[str, Any]]:
-    rank_entries: dict[int, dict[str, Any]] = {}
-    for idx, (user_id, total_amt) in enumerate(top_entries[:3], start=1):
-        target_user: discord.User | discord.Member | None = None
-        if guild is not None:
-            target_user = guild.get_member(user_id)
-        if target_user is None:
-            target_user = client.get_user(user_id)
-        if target_user is None:
-            try:
-                target_user = await client.fetch_user(user_id)
-            except discord.HTTPException:
-                target_user = None
-
-        display_name = target_user.display_name if target_user else f"User {user_id}"
-        av_bytes: bytes | None = None
-        if target_user is not None:
-            try:
-                av_asset = target_user.display_avatar.with_size(256)
-                av_bytes = await av_asset.read()
-            except Exception:
-                av_bytes = None
-
-        rank_entries[idx] = {
-            "name": display_name,
-            "amount_text": f"{total_amt:,} บาท",
-            "avatar_bytes": av_bytes,
-        }
-
-    return rank_entries
-
-
-async def clear_old_top_donator_messages(
-    client: discord.Client,
-    channel: discord.abc.Messageable,
-    clear_all_old: bool = True,
-) -> None:
-    last_msg_id_str = get_bot_state("top_donator_last_msg_id", "")
-    if last_msg_id_str.isdigit():
-        try:
-            old_msg = await channel.fetch_message(int(last_msg_id_str))
-            await old_msg.delete()
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            pass
-
-    if clear_all_old and hasattr(channel, "history"):
-        try:
-            async for msg in channel.history(limit=25):
-                if client.user and msg.author.id == client.user.id:
-                    if "TOP DONATOR" in (msg.content or "") or msg.attachments:
-                        try:
-                            await msg.delete()
-                        except discord.HTTPException:
-                            pass
-        except discord.HTTPException:
-            pass
-
-
-async def publish_top_donator_board(
-    client: discord.Client,
-    guild: discord.Guild | None = None,
-    clear_all_old: bool = True,
-) -> tuple[bool, str]:
-    async with top_board_lock:
-        month_key = get_current_month_key()
-        month_tag = get_current_month_tag()
-
-        top_channel = client.get_channel(TOP_DONATOR_CHANNEL_ID)
-        if top_channel is None:
-            try:
-                top_channel = await client.fetch_channel(TOP_DONATOR_CHANNEL_ID)
-            except discord.HTTPException:
-                top_channel = None
-
-        target_guild = guild or (top_channel.guild if hasattr(top_channel, "guild") else None)
-        top_entries = get_monthly_top_donators(month_key, limit=3)
-        rank_entries = await fetch_rank_entries(client, target_guild, top_entries)
-
-        rendered = await asyncio.to_thread(_render_leaderboard_gif_sync, rank_entries)
-        if rendered and top_channel is not None and isinstance(top_channel, discord.abc.Messageable):
-            if os.path.exists(OUTPUT_PATH):
-                file_size = os.path.getsize(OUTPUT_PATH)
-                if file_size > MAX_DISCORD_GIF_BYTES:
-                    size_mb = file_size / (1024 * 1024)
-                    return False, f"⚠️ ไฟล์ result.gif มีขนาด {size_mb:.1f} MB เกินลิมิตส่ง Discord"
-
-            try:
-                await clear_old_top_donator_messages(client, top_channel, clear_all_old=clear_all_old)
-                sent_msg = await top_channel.send(
-                    content=f"**🏆 TOP DONATOR ประจำเดือน {month_tag}**",
-                    file=discord.File(OUTPUT_PATH, filename="result.gif"),
-                )
-                set_bot_state("top_donator_last_msg_id", str(sent_msg.id))
-                return True, "อัปเดต GIF พร้อมโปรไฟล์ ชื่อ และยอดสะสมเรียบร้อย"
-            except discord.HTTPException as exc:
-                logger.exception("Failed to send Top Donator GIF to channel %s", TOP_DONATOR_CHANNEL_ID)
-                return False, f"⚠️ ส่งเข้า Discord ไม่สำเร็จ: {exc}"
-
-        return False, f"⚠️ ไม่พบไฟล์ {TEMPLATE_PATH} หรือสิทธิ์ห้องไม่พอ"
-
-
-async def monthly_top_donator_scheduler(client: discord.Client) -> None:
-    await client.wait_until_ready()
-    while not client.is_closed():
-        try:
-            now = dt.datetime.now().astimezone()
-            last_day_of_month = calendar.monthrange(now.year, now.month)[1]
-            month_key = now.strftime("%Y-%m")
-
-            if now.day == last_day_of_month and now.hour == 23 and now.minute >= 55:
-                last_auto_month = get_bot_state("top_donator_auto_month", "")
-                if last_auto_month != month_key:
-                    ok, _ = await publish_top_donator_board(client, clear_all_old=True)
-                    if ok:
-                        set_bot_state("top_donator_auto_month", month_key)
-                        logger.info("Auto-updated monthly Top Donator GIF for %s", month_key)
-        except Exception:
-            logger.exception("Error in monthly Top Donator scheduler")
-
-        await asyncio.sleep(30)
 
 
 def get_user_lock(user_id: int) -> asyncio.Lock:
@@ -2417,7 +1817,6 @@ class SlipApproveDetailsModal(discord.ui.Modal, title="✅ กรอกราย
         async with get_user_lock(self.user_id):
             add_balance(self.user_id, self.amount_int)
             add_rp(self.user_id, self.amount_int)
-            record_topup_history(self.user_id, self.amount_int)
 
         embed = self.target_message.embeds[0]
         embed.color = discord.Color.green()
@@ -2695,7 +2094,6 @@ class AngpaoApproveModal(discord.ui.Modal, title="✅ อนุมัติซ�
         async with get_user_lock(self.user_id):
             add_balance(self.user_id, amount_int)
             add_rp(self.user_id, amount_int)
-            record_topup_history(self.user_id, amount_int)
             new_bal = get_balance(self.user_id)
             new_rp = get_rp(self.user_id)
 
@@ -3314,7 +2712,6 @@ class StarblockUnifiedBot(discord.Client):
         intents.voice_states = True
         super().__init__(intents=intents, application_id=APP_ID or None)
         self.tree = StarblockCommandTree(self)
-        self._monthly_task: asyncio.Task[Any] | None = None
         self._voice_cleaner_task: asyncio.Task[Any] | None = None
         self._commands_synced = False
 
@@ -3331,7 +2728,6 @@ class StarblockUnifiedBot(discord.Client):
         self.add_view(IntroStickyView())
         self.add_dynamic_items(RateButton, ViewReviewsButton)
 
-        self._monthly_task = asyncio.create_task(monthly_top_donator_scheduler(self))
         self._voice_cleaner_task = asyncio.create_task(empty_voice_room_cleaner(self))
 
         if not self._commands_synced:
@@ -3381,16 +2777,6 @@ class StarblockUnifiedBot(discord.Client):
                 except discord.HTTPException:
                     pass
                 await refresh_sticky_intro_button(self, message.channel)
-
-        if message.content.strip().lower() == "!updatetop":
-            if is_admin(message.author):
-                ok, info_msg = await publish_top_donator_board(self, message.guild, clear_all_old=True)
-                month_tag = get_current_month_tag()
-                if ok:
-                    await message.reply(f"✅ ส่ง Top Donator ({month_tag}) ลงห้อง <#{TOP_DONATOR_CHANNEL_ID}> แล้ว — {info_msg}")
-                else:
-                    await message.reply(info_msg)
-            return
 
         ticket_info = active_tickets.get(message.channel.id)
         if not ticket_info:
@@ -3487,36 +2873,10 @@ async def give_rp(interaction: discord.Interaction, member: discord.Member, amou
     )
 
 
-@bot.tree.command(name="updatetop", description="แปะโปรไฟล์ ชื่อ ยอดสะสม และเหรียญอันดับ 1, 2, 3 ทับ template.gif")
-@app_commands.default_permissions(administrator=True)
-async def updatetop_cmd(interaction: discord.Interaction):
-    if not is_admin(interaction.user):
-        await interaction.response.send_message("❌ เฉพาะแอดมินเท่านั้นที่ใช้คำสั่งนี้ได้ครับ", ephemeral=True)
-        return
-
-    await interaction.response.defer(ephemeral=True)
-    ok, info_msg = await publish_top_donator_board(interaction.client, interaction.guild, clear_all_old=True)
-    month_tag = get_current_month_tag()
-    if ok:
-        await interaction.followup.send(
-            f"✅ ส่ง Top Donator ({month_tag}) ลงห้อง <#{TOP_DONATOR_CHANNEL_ID}> แล้ว — {info_msg}",
-            ephemeral=True,
-        )
-    else:
-        await interaction.followup.send(info_msg, ephemeral=True)
-
-
 @bot.tree.command(name="reset_money", description="ล้างยอดเงิน (บาท) ของผู้เล่นที่ระบุ")
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(
-    member="ผู้เล่นที่ต้องการล้างยอดเงิน",
-    clear_top_donator="ล้างยอดสะสม Top Donator เดือนนี้ด้วยหรือไม่ (ค่าเริ่มต้น: ไม่ล้าง)",
-)
-async def reset_money(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    clear_top_donator: bool = False,
-):
+@app_commands.describe(member="ผู้เล่นที่ต้องการล้างยอดเงิน")
+async def reset_money(interaction: discord.Interaction, member: discord.Member):
     if not is_admin(interaction.user):
         await interaction.response.send_message("❌ เฉพาะแอดมินเท่านั้นที่ใช้คำสั่งนี้ได้ครับ", ephemeral=True)
         return
@@ -3524,12 +2884,9 @@ async def reset_money(
     async with get_user_lock(member.id):
         old_bal = get_balance(member.id)
         set_balance(member.id, 0)
-        if clear_top_donator:
-            reset_user_topup_history(member.id, get_current_month_key())
 
-    extra = " (รวมถึงล้างยอดสะสม Top Donator เดือนนี้แล้ว)" if clear_top_donator else ""
     await interaction.response.send_message(
-        f"✅ ล้างยอดเงินของ {member.mention} เรียบร้อยแล้ว (เดิม **{old_bal} บาท** -> **0 บาท**){extra}",
+        f"✅ ล้างยอดเงินของ {member.mention} เรียบร้อยแล้ว (เดิม **{old_bal} บาท** -> **0 บาท**)",
         ephemeral=True,
     )
 
@@ -3552,7 +2909,7 @@ async def reset_rp(interaction: discord.Interaction, member: discord.Member):
     )
 
 
-@bot.tree.command(name="reset_all_wallet", description="ล้างทั้งเงิน (บาท), พ้อย (RP) และยอด Top Donator ของผู้เล่นที่ระบุ")
+@bot.tree.command(name="reset_all_wallet", description="ล้างทั้งเงิน (บาท) และพ้อย (RP) ของผู้เล่นที่ระบุ")
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(member="ผู้เล่นที่ต้องการล้างข้อมูลทั้งหมด")
 async def reset_all_wallet(interaction: discord.Interaction, member: discord.Member):
@@ -3565,13 +2922,11 @@ async def reset_all_wallet(interaction: discord.Interaction, member: discord.Mem
         old_rp = get_rp(member.id)
         set_balance(member.id, 0)
         set_rp(member.id, 0)
-        reset_user_topup_history(member.id, get_current_month_key())
 
     await interaction.response.send_message(
         f"✅ ล้างข้อมูลกระเป๋าทั้งหมดของ {member.mention} เรียบร้อยแล้ว\n"
         f"• **เงิน:** {old_bal} บาท -> **0 บาท**\n"
-        f"• **พ้อย:** {old_rp} RP -> **0 RP**\n"
-        f"• **ยอดสะสม Top Donator เดือนนี้:** รีเซ็ตเป็น **0** แล้ว",
+        f"• **พ้อย:** {old_rp} RP -> **0 RP**",
         ephemeral=True,
     )
 
