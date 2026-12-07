@@ -1,19 +1,23 @@
 import asyncio
 import base64
+import calendar
+import datetime as dt
 import json
 import logging
+import math
 import os
 import random
 import re
-import secrets
 import sqlite3
-import string
 import time
+from collections import defaultdict, deque
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import discord
 from discord import app_commands
+from PIL import Image, ImageDraw, ImageFont, ImageSequence
 
 TOKEN = os.getenv("TOKEN", "").strip()
 
@@ -32,6 +36,13 @@ def extract_app_id_from_token(token: str) -> int:
 
 APP_ID = extract_app_id_from_token(TOKEN)
 
+# ==========================================
+# Channel, Role, and Feature Configuration
+# ==========================================
+COMMAND_LOG_CHANNEL_ID = 1571820453180211260
+TOP_DONATOR_CHANNEL_ID = 1578289876695130255
+INTRO_CHANNEL_ID = 1579576431539789834
+
 TOPUP_LOG_CHANNEL_ID = 1577719763851939901
 SLIP_CHECK_CHANNEL_ID = 1578189155282985131
 ORDER_LOG_CHANNEL_ID = 1578189055705874452
@@ -41,7 +52,134 @@ TOPUP_CHANNEL_ID = 1571835861677641748
 SUPPORT_CHANNEL_ID = 1571818022396498000
 ADMIN_ROLE_ID = 1578049931627724800
 
-# Staff Review Board Configuration
+VOICE_PANEL_CHANNEL_ID = 1579308459026026516
+VOICE_CATEGORY_ID = 1572584362392682547
+VOICE_LOG_CHANNEL_ID = 0
+ROOM_NOTICE_DELETE_SECONDS = 10
+MAX_VOICE_ROOMS_PER_USER = 2
+EMPTY_ROOM_DELETE_SECONDS = 3600
+CHECK_INTERVAL_SECONDS = 60
+
+GENDER_ROLE_MALE_ID = 1579577939287081102
+GENDER_ROLE_FEMALE_ID = 1579578015153791126
+GENDER_ROLE_LGBTQ_ID = 1579578107931787294
+
+GENDER_CONFIG: dict[str, dict[str, Any]] = {
+    "male": {"label": "ชาย", "emoji": "👨", "role_id": GENDER_ROLE_MALE_ID, "color": 0x3498DB},
+    "female": {"label": "หญิง", "emoji": "👩", "role_id": GENDER_ROLE_FEMALE_ID, "color": 0xE91E63},
+    "lgbtq": {"label": "เพศที่ 3", "emoji": "🌈", "role_id": GENDER_ROLE_LGBTQ_ID, "color": 0x9B59B6},
+}
+
+TIME_SLOT_LABELS: dict[str, str] = {
+    "00_06": "00:00 - 06:00",
+    "06_12": "06:00 - 12:00",
+    "12_18": "12:00 - 18:00",
+    "18_24": "18:00 - 24:00",
+    "all_day": "ออนเรื่อยๆ ทั้งวัน",
+}
+
+DAY_GROUP_LABELS: dict[str, str] = {
+    "everyday": "ทุกวัน",
+    "weekdays": "จันทร์-ศุกร์",
+    "weekends": "เสาร์-อาทิตย์",
+}
+
+SPAM_WINDOW_SECONDS = 12.0
+SPAM_MAX_MESSAGES = 6
+SPAM_TIMEOUT_MINUTES = 5
+MAX_SPAM_STRIKES_BEFORE_BAN = 2
+SPAM_LOG_CHANNEL_ID = 0
+
+ALLOWED_DOMAINS = (
+    "youtube.com",
+    "www.youtube.com",
+    "youtu.be",
+    "tenor.com",
+    "giphy.com",
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+)
+
+DANGEROUS_EXTENSIONS = (
+    ".exe", ".bat", ".cmd", ".scr", ".vbs", ".js",
+    ".jar", ".apk", ".msi", ".ps1", ".com", ".pif",
+)
+
+URL_REGEX = re.compile(r"(https?://[^\s<>]+|discord\.gg/[^\s<>]+|discord\.com/invite/[^\s<>]+)", re.IGNORECASE)
+
+RANK_ROLE_IDS: dict[str, int] = {
+    "rank_vip": 1571834290063278191,
+    "rank_master": 1578285784786804836,
+    "rank_elite": 1578286100827349052,
+    "rank_legend": 1578286307724107957,
+    "rank_starlord": 1578286400560701471,
+}
+
+DOWNLOAD_DIR = "/storage/emulated/0/Download"
+TEMPLATE_PATH = os.path.join(DOWNLOAD_DIR, "template.gif")
+OUTPUT_PATH = os.path.join(DOWNLOAD_DIR, "result.gif")
+
+MAX_DISCORD_GIF_BYTES = 10 * 1024 * 1024
+MAX_GIF_WIDTH = 640
+MAX_GIF_FRAMES = 45
+
+RANK_BADGE_THEME = {
+    1: {
+        "outer_dark": "#78350F",
+        "mid_metal": "#F59E0B",
+        "bright_metal": "#FDE047",
+        "medal_bg": "#FACC15",
+        "medal_inner": "#CA8A04",
+        "ribbon": "#D97706",
+        "ribbon_edge": "#FEF08A",
+        "scale": 1.08,
+    },
+    2: {
+        "outer_dark": "#1E3A5F",
+        "mid_metal": "#60A5FA",
+        "bright_metal": "#BAE6FD",
+        "medal_bg": "#93C5FD",
+        "medal_inner": "#3B82F6",
+        "ribbon": "#3B82F6",
+        "ribbon_edge": "#E0F2FE",
+        "scale": 1.0,
+    },
+    3: {
+        "outer_dark": "#431407",
+        "mid_metal": "#C2410C",
+        "bright_metal": "#FB923C",
+        "medal_bg": "#EA580C",
+        "medal_inner": "#9A3412",
+        "ribbon": "#B45309",
+        "ribbon_edge": "#FED7AA",
+        "scale": 1.0,
+    },
+}
+
+VISUAL_SLOTS = [
+    {"rank_target": 2, "x": 0.21, "y": 0.48, "name_y": 0.715, "amt_y": 0.765},
+    {"rank_target": 1, "x": 0.50, "y": 0.47, "name_y": 0.715, "amt_y": 0.765},
+    {"rank_target": 3, "x": 0.79, "y": 0.48, "name_y": 0.715, "amt_y": 0.765},
+]
+
+THAI_FONT_CANDIDATES = [
+    os.path.join(DOWNLOAD_DIR, "Kanit-Bold.ttf"),
+    os.path.join(DOWNLOAD_DIR, "NotoSansThai-Bold.ttf"),
+    os.path.join(DOWNLOAD_DIR, "Sarabun-Bold.ttf"),
+    os.path.join(DOWNLOAD_DIR, "thai_font.ttf"),
+    "/system/fonts/NotoSansThai-Bold.ttf",
+    "/system/fonts/NotoSansThai-Regular.ttf",
+    "/system/fonts/NotoSansThaiUI-Bold.ttf",
+]
+
+LATIN_FONT_CANDIDATES = [
+    os.path.join(DOWNLOAD_DIR, "Kanit-Bold.ttf"),
+    "/system/fonts/Roboto-Bold.ttf",
+    "/system/fonts/Roboto-Regular.ttf",
+    "/system/fonts/DroidSans-Bold.ttf",
+    "/system/fonts/DroidSans.ttf",
+]
+
 STAFF_ROLE_ID = 1571831874559418428
 NO_VOTE_ROLE_IDS: frozenset[int] = frozenset({
     1571831158566817822,
@@ -141,8 +279,8 @@ RANK_PERKS = {
             "• เปลี่ยนชื่อเล่นของตัวเองในเกมได้ (/nick)"
         ),
     },
-    "rank_eden": {
-        "title": "💠 ยศ EDEN (350 บาท)",
+    "rank_elite": {
+        "title": "💠 ยศ ELITE (350 บาท)",
         "color": 0x3498DB,
         "perks": (
             "• ตั้งจุดบ้าน (/home) ได้สูงสุด 12 จุด\n"
@@ -199,26 +337,1195 @@ SHOP_ITEMS = [
     {"id": "prot_128", "emoji_name": "128128", "fallback_emoji": "🪨", "name": "หินโพรเทคขนาด (บิน) 128x128", "price": 150, "desc": "หินโพรเทคขนาด 128x128 (บินได้)"},
     {"id": "prot_256", "emoji_name": "256256", "fallback_emoji": "🪨", "name": "หินโพรเทคขนาด (บิน) 256x256", "price": 400, "desc": "หินโพรเทคขนาด 256x256 (บินได้)"},
     {"id": "book_3x3", "emoji_name": "book", "fallback_emoji": "📖", "name": "สมุด 3x3", "price": 230, "desc": "ใช้ได้ทั้งที่ขุด จอบ ที่ขุดดิน"},
-    {"id": "rank_vip", "emoji_name": None, "fallback_emoji": "⭐", "name": "ยศ VIP", "price": 80, "desc": "กดเมนู 'ดูความสามารถยศ' เพื่ออ่านสิทธิ์ทั้งหมด"},
-    {"id": "rank_master", "emoji_name": None, "fallback_emoji": "⚔️", "name": "ยศ MASTER", "price": 120, "desc": "กดเมนู 'ดูความสามารถยศ' เพื่ออ่านสิทธิ์ทั้งหมด"},
+    {"id": "rank_vip", "emoji_name": None, "fallback_emoji": "⭐", "name": "ยศ VIP", "price": 80, "desc": "รับยศ VIP ในดิสและในเกม"},
+    {"id": "rank_master", "emoji_name": None, "fallback_emoji": "⚔️", "name": "ยศ MASTER", "price": 120, "desc": "รับยศ MASTER ในดิสและในเกม"},
     {"id": "rank_farmer", "emoji_name": None, "fallback_emoji": "🌾", "name": "ยศ FARMER", "price": 200, "desc": "กดเมนู 'ดูความสามารถยศ' เพื่ออ่านสิทธิ์ทั้งหมด"},
-    {"id": "rank_eden", "emoji_name": None, "fallback_emoji": "💠", "name": "ยศ EDEN", "price": 350, "desc": "กดเมนู 'ดูความสามารถยศ' เพื่ออ่านสิทธิ์ทั้งหมด"},
-    {"id": "rank_legend", "emoji_name": None, "fallback_emoji": "👑", "name": "ยศ LEGEND", "price": 450, "desc": "กดเมนู 'ดูความสามารถยศ' เพื่ออ่านสิทธิ์ทั้งหมด"},
-    {"id": "rank_starlord", "emoji_name": None, "fallback_emoji": "🌟", "name": "ยศ STARLORD", "price": 550, "desc": "กดเมนู 'ดูความสามารถยศ' เพื่ออ่านสิทธิ์ทั้งหมด"},
+    {"id": "rank_elite", "emoji_name": None, "fallback_emoji": "💠", "name": "ยศ ELITE", "price": 350, "desc": "รับยศ ELITE ในดิสและในเกม"},
+    {"id": "rank_legend", "emoji_name": None, "fallback_emoji": "👑", "name": "ยศ LEGEND", "price": 450, "desc": "รับยศ LEGEND ในดิสและในเกม"},
+    {"id": "rank_starlord", "emoji_name": None, "fallback_emoji": "🌟", "name": "ยศ STARLORD", "price": 550, "desc": "รับยศ STARLORD ในดิสและในเกม"},
 ]
 
 RP_REWARDS = [
-    {"name": "เกลือ", "emoji_name": "Sugar", "fallback_emoji": "🧂", "weight": 40.0, "claimable": False, "is_reroll": False, "is_salt": True},
-    {"name": "เพชร 5 อัน", "emoji_name": "Diamond", "fallback_emoji": "💎", "weight": 14.0, "claimable": True, "is_reroll": False, "is_salt": False},
-    {"name": "ปีก Elytra 1 อัน", "emoji_name": "Elytra", "fallback_emoji": "🪽", "weight": 14.0, "claimable": True, "is_reroll": False, "is_salt": False},
-    {"name": "level 10", "emoji_name": "level", "fallback_emoji": "🧪", "weight": 16.0, "claimable": True, "is_reroll": False, "is_salt": False},
-    {"name": "เงินสตาร์ 1,000", "emoji_name": "StarkMoney", "fallback_emoji": "🪙", "weight": 7.0, "claimable": True, "is_reroll": False, "is_salt": False},
-    {"name": "เครื่องราง 1 อัน", "emoji_name": "Totem", "fallback_emoji": "🧿", "weight": 2.5, "claimable": True, "is_reroll": False, "is_salt": False},
-    {"name": "หมุนได้อีกรอบ", "emoji_name": "conceagain", "fallback_emoji": "🔄", "weight": 2.5, "claimable": False, "is_reroll": True, "is_salt": False},
-    {"name": "เนเธอร์สตาร์ 1 อัน", "emoji_name": "Netherstar", "fallback_emoji": "🌟", "weight": 0.8, "claimable": True, "is_reroll": False, "is_salt": False},
-    {"name": "สมุด 3x3 เวล 3 (1 เล่ม)", "emoji_name": "book", "fallback_emoji": "📖", "weight": 0.7, "claimable": True, "is_reroll": False, "is_salt": False},
-    {"name": "เนเธอร์ไรท์ 3 ก้อน", "emoji_name": "Netherite", "fallback_emoji": "🧱", "weight": 2.5, "claimable": True, "is_reroll": False, "is_salt": False},
+    {"name": "เกลือ", "emoji_name": "Sugar", "fallback_emoji": "🧂", "weight": 35.0, "claimable": False, "is_reroll": False, "is_salt": True},
+    {"name": "Level 10", "emoji_name": "level", "fallback_emoji": "🧪", "weight": 16.0, "claimable": True, "is_reroll": False, "is_salt": False},
+    {"name": "เพชร", "emoji_name": "Diamond", "fallback_emoji": "💎", "weight": 15.0, "claimable": True, "is_reroll": False, "is_salt": False},
+    {"name": "ปีก Elytra", "emoji_name": "Elytra", "fallback_emoji": "🪽", "weight": 14.0, "claimable": True, "is_reroll": False, "is_salt": False},
+    {"name": "เงินสตาร์", "emoji_name": "StarkMoney", "fallback_emoji": "🪙", "weight": 8.0, "claimable": True, "is_reroll": False, "is_salt": False},
+    {"name": "เครื่องราง", "emoji_name": "Totem", "fallback_emoji": "🧿", "weight": 3.0, "claimable": True, "is_reroll": False, "is_salt": False},
+    {"name": "หมุนได้อีกรอบ", "emoji_name": "conceagain", "fallback_emoji": "🔄", "weight": 3.0, "claimable": False, "is_reroll": True, "is_salt": False},
+    {"name": "เนเธอร์ไรท์", "emoji_name": "Netherite", "fallback_emoji": "🧱", "weight": 3.0, "claimable": True, "is_reroll": False, "is_salt": False},
+    {"name": "เนเธอร์สตาร์", "emoji_name": "Netherstar", "fallback_emoji": "🌟", "weight": 1.5, "claimable": True, "is_reroll": False, "is_salt": False},
+    {"name": "สมุด 3x3", "emoji_name": "book", "fallback_emoji": "📖", "weight": 1.5, "claimable": True, "is_reroll": False, "is_salt": False},
 ]
+
+MODE_LABELS = {
+    "solo": "อยู่คนเดียว",
+    "friends": "กำหนดเพื่อนเข้าได้",
+    "locked": "ล็อกเป็นส่วนตัว",
+    "public": "เปิดให้คนเข้าทั้งดิส",
+}
+
+# ==========================================
+# Shared State & Locks
+# ==========================================
+managed_voice_rooms: dict[int, dict[str, Any]] = {}
+pending_voice_setup: dict[int, dict[str, Any]] = {}
+voice_lock = asyncio.Lock()
+
+pending_intro_data: dict[int, dict[str, str]] = {}
+sticky_intro_message_id: int | None = None
+sticky_intro_lock = asyncio.Lock()
+
+user_msg_times: dict[tuple[int, int], deque[float]] = defaultdict(deque)
+user_recent_msg_ids: dict[tuple[int, int], deque[tuple[int, float]]] = defaultdict(deque)
+user_last_msg: dict[tuple[int, int], tuple[str, int, float]] = {}
+user_spam_strikes: dict[tuple[int, int], int] = defaultdict(int)
+
+user_locks: dict[int, asyncio.Lock] = {}
+active_tickets: dict[int, dict] = {}
+top_board_lock = asyncio.Lock()
+
+
+def is_admin(member: discord.abc.User) -> bool:
+    if not isinstance(member, discord.Member):
+        return False
+    return member.guild_permissions.administrator or member.get_role(ADMIN_ROLE_ID) is not None
+
+
+def count_user_voice_rooms(user_id: int) -> int:
+    return sum(1 for info in managed_voice_rooms.values() if info["owner_id"] == user_id)
+
+
+def count_human_members(channel: discord.VoiceChannel) -> int:
+    return sum(1 for m in channel.members if not m.bot)
+
+
+async def send_channel_log(client: discord.Client, channel_id: int, text: str) -> None:
+    if not channel_id:
+        return
+    ch = client.get_channel(channel_id)
+    if ch is None:
+        try:
+            ch = await client.fetch_channel(channel_id)
+        except discord.HTTPException:
+            return
+    if isinstance(ch, discord.abc.Messageable):
+        try:
+            await ch.send(text)
+        except discord.HTTPException:
+            pass
+
+
+async def log_command_usage(interaction: discord.Interaction) -> None:
+    if not COMMAND_LOG_CHANNEL_ID or interaction.command is None:
+        return
+
+    cmd_name = interaction.command.qualified_name
+    ch_mention = interaction.channel.mention if isinstance(interaction.channel, discord.abc.GuildChannel) else "DM"
+    guild_name = interaction.guild.name if interaction.guild else "DM"
+
+    options_parts: list[str] = []
+    raw_opts = (interaction.data or {}).get("options") if isinstance(interaction.data, dict) else None
+    if isinstance(raw_opts, list):
+        for opt in raw_opts:
+            if isinstance(opt, dict) and "name" in opt and "value" in opt:
+                options_parts.append(f"{opt['name']}={opt['value']}")
+    opts_str = f" ({', '.join(options_parts)})" if options_parts else ""
+
+    embed = discord.Embed(
+        title="Command Execution Log",
+        color=0x5865F2,
+        timestamp=discord.utils.utcnow(),
+    )
+    embed.add_field(name="User", value=f"{interaction.user.mention} (`{interaction.user.id}`)", inline=True)
+    embed.add_field(name="Command", value=f"`/{cmd_name}{opts_str}`", inline=True)
+    embed.add_field(name="Channel", value=f"{ch_mention} • `{guild_name}`", inline=False)
+
+    ch = interaction.client.get_channel(COMMAND_LOG_CHANNEL_ID)
+    if ch is None:
+        try:
+            ch = await interaction.client.fetch_channel(COMMAND_LOG_CHANNEL_ID)
+        except discord.HTTPException:
+            ch = None
+    if isinstance(ch, discord.abc.Messageable):
+        try:
+            await ch.send(embed=embed)
+        except discord.HTTPException:
+            pass
+
+
+# ==========================================
+# Intro Sticky Panel, Modal, Select & Role Assignment
+# ==========================================
+async def refresh_sticky_intro_button(client: discord.Client, channel: discord.abc.Messageable | None = None) -> None:
+    global sticky_intro_message_id
+
+    target_ch = channel
+    if target_ch is None and INTRO_CHANNEL_ID:
+        ch_obj = client.get_channel(INTRO_CHANNEL_ID)
+        if ch_obj is None:
+            try:
+                ch_obj = await client.fetch_channel(INTRO_CHANNEL_ID)
+            except discord.HTTPException:
+                ch_obj = None
+        if isinstance(ch_obj, discord.abc.Messageable):
+            target_ch = ch_obj
+
+    if target_ch is None:
+        return
+
+    async with sticky_intro_lock:
+        if sticky_intro_message_id is not None:
+            try:
+                old_msg = await target_ch.fetch_message(sticky_intro_message_id)
+                await old_msg.delete()
+            except discord.HTTPException:
+                pass
+            sticky_intro_message_id = None
+
+        embed = discord.Embed(
+            title="🪪 แนะนำตัวผู้เล่น — 『 Starblocktown 』",
+            description=(
+                "กดปุ่มด้านล่างเพื่อกรอกแบบฟอร์มแนะนำตัว\n"
+                "• **1. ชื่อเล่น** • **2. ชื่อในเกม** • **3. สไตล์การเล่น**\n"
+                "• **วัน/ช่วงเวลาออน** • **เพศ (รับยศอัตโนมัติ)** • **สิ่งที่อยากบอกเพื่อนๆ**"
+            ),
+            color=0x5865F2,
+        )
+        try:
+            new_msg = await target_ch.send(embed=embed, view=IntroStickyView())
+            sticky_intro_message_id = new_msg.id
+        except discord.HTTPException:
+            pass
+
+
+class IntroFormModal(discord.ui.Modal, title="🪪 แบบฟอร์มแนะนำตัวผู้เล่น"):
+    nickname = discord.ui.TextInput(
+        label="1. ชื่อเล่น",
+        placeholder="เช่น บอส",
+        required=True,
+        max_length=60,
+    )
+    ign = discord.ui.TextInput(
+        label="2. ชื่อในเกม",
+        placeholder="เช่น Steve_TH",
+        required=True,
+        max_length=60,
+    )
+    playstyle = discord.ui.TextInput(
+        label="3. สไตล์การเล่น",
+        placeholder="เช่น ฟาร์ม / สร้างบ้าน / ล่าบอส / สายชิล",
+        required=True,
+        max_length=80,
+    )
+    bio = discord.ui.TextInput(
+        label="สิ่งที่อยากบอกเพื่อนๆ",
+        placeholder="เช่น หาตี้ฟาร์ม หาเพื่อนคุยเล่น ทักได้ครับ!",
+        style=discord.TextStyle.paragraph,
+        required=True,
+        max_length=250,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        pending_intro_data[interaction.user.id] = {
+            "nickname": self.nickname.value.strip(),
+            "ign": self.ign.value.strip(),
+            "playstyle": self.playstyle.value.strip(),
+            "bio": self.bio.value.strip(),
+            "day_group": "everyday",
+            "time_slot": "18_24",
+            "gender": "male",
+        }
+        try:
+            await interaction.response.send_message(
+                "✨ เลื่อนเลือก **วัน** และ **ช่วงเวลาออน** แล้วกดปุ่ม **เพศ** เพื่อส่งการ์ดแนะนำตัวได้เลยครับ:",
+                view=IntroOptionsAndGenderView(interaction.user.id),
+                ephemeral=True,
+            )
+        except discord.NotFound:
+            pass
+
+
+class IntroDaySelect(discord.ui.Select):
+    def __init__(self, owner_id: int):
+        options = [
+            discord.SelectOption(label="วัน: ทุกวัน", value="everyday", emoji="📅", default=True),
+            discord.SelectOption(label="วัน: จันทร์ - ศุกร์", value="weekdays", emoji="🗓️"),
+            discord.SelectOption(label="วัน: เสาร์ - อาทิตย์", value="weekends", emoji="🎉"),
+        ]
+        super().__init__(
+            placeholder="📅 เลื่อนเลือกวันที่ออนบ่อย...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+        self.owner_id = owner_id
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            try:
+                await interaction.response.send_message("❌ เมนูนี้ไม่ใช่ของคุณครับ", ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+        data = pending_intro_data.setdefault(self.owner_id, {})
+        data["day_group"] = self.values[0]
+        try:
+            await interaction.response.defer()
+        except discord.NotFound:
+            pass
+
+
+class IntroTimeSelect(discord.ui.Select):
+    def __init__(self, owner_id: int):
+        options = [
+            discord.SelectOption(label="00:00 - 06:00", value="00_06", emoji="🌙"),
+            discord.SelectOption(label="06:00 - 12:00", value="06_12", emoji="🌅"),
+            discord.SelectOption(label="12:00 - 18:00", value="12_18", emoji="☀️"),
+            discord.SelectOption(label="18:00 - 24:00", value="18_24", emoji="🌆", default=True),
+            discord.SelectOption(label="ออนเรื่อยๆ ทั้งวัน", value="all_day", emoji="⏰"),
+        ]
+        super().__init__(
+            placeholder="⏰ เลื่อนเลือกช่วงเวลาออน (00:00 - 24:00)...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1,
+        )
+        self.owner_id = owner_id
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            try:
+                await interaction.response.send_message("❌ เมนูนี้ไม่ใช่ของคุณครับ", ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+        data = pending_intro_data.setdefault(self.owner_id, {})
+        data["time_slot"] = self.values[0]
+        try:
+            await interaction.response.defer()
+        except discord.NotFound:
+            pass
+
+
+class IntroOptionsAndGenderView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.add_item(IntroDaySelect(owner_id))
+        self.add_item(IntroTimeSelect(owner_id))
+
+    async def _finalize_intro(self, interaction: discord.Interaction, gender_key: str) -> None:
+        if interaction.user.id != self.owner_id:
+            try:
+                await interaction.response.send_message("❌ ปุ่มนี้ไม่ใช่ของคุณครับ", ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except discord.NotFound:
+            return
+
+        data = pending_intro_data.pop(self.owner_id, None)
+        if not data:
+            try:
+                await interaction.followup.send("❌ ข้อมูลแบบฟอร์มหมดอายุ กรุณากดกรอกใหม่อีกครั้งครับ", ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+
+        cfg = GENDER_CONFIG[gender_key]
+        day_text = DAY_GROUP_LABELS.get(data.get("day_group", "everyday"), "ทุกวัน")
+        time_text = TIME_SLOT_LABELS.get(data.get("time_slot", "18_24"), "18:00 - 24:00")
+        schedule_line = f"{day_text} • {time_text}"
+
+        guild = interaction.guild
+        role_mention = f"{cfg['emoji']} {cfg['label']}"
+
+        if guild is not None and isinstance(interaction.user, discord.Member):
+            all_gender_role_ids = {
+                GENDER_ROLE_MALE_ID,
+                GENDER_ROLE_FEMALE_ID,
+                GENDER_ROLE_LGBTQ_ID,
+            }
+            roles_to_remove = [
+                r for r in interaction.user.roles
+                if r.id in all_gender_role_ids and r.id != cfg["role_id"]
+            ]
+            target_role = guild.get_role(cfg["role_id"])
+            try:
+                if roles_to_remove:
+                    await interaction.user.remove_roles(*roles_to_remove, reason="Update intro gender role")
+                if target_role is not None and target_role not in interaction.user.roles:
+                    await interaction.user.add_roles(target_role, reason="Assign intro gender role")
+                if target_role is not None:
+                    role_mention = f"{cfg['emoji']} {target_role.mention}"
+            except discord.Forbidden:
+                role_mention = f"{cfg['emoji']} {cfg['label']} *(ยศบอทอยู่ต่ำกว่ายศเพศ)*"
+            except discord.HTTPException:
+                pass
+
+        intro_ch = interaction.client.get_channel(INTRO_CHANNEL_ID) if INTRO_CHANNEL_ID else interaction.channel
+        if not isinstance(intro_ch, discord.abc.Messageable):
+            try:
+                await interaction.followup.send("❌ ไม่พบห้องแนะนำตัวครับ", ephemeral=True)
+            except discord.NotFound:
+                pass
+            return
+
+        embed = discord.Embed(
+            title=f"🪪 {data['nickname']} ({data['ign']})",
+            description=(
+                f"**1. ชื่อเล่น:** {data['nickname']} | **2. ชื่อในเกม:** {data['ign']} | **เพศ:** {role_mention}\n"
+                f"**3. สไตล์การเล่น:** {data['playstyle']}\n"
+                f"**เวลาที่ออนบ่อย:** {schedule_line}\n"
+                f"**สิ่งที่อยากบอกเพื่อนๆ:** {data['bio']}"
+            ),
+            color=cfg["color"],
+            timestamp=discord.utils.utcnow(),
+        )
+        embed.set_author(
+            name=f"{interaction.user.display_name} (@{interaction.user.name})",
+            icon_url=interaction.user.display_avatar.url,
+        )
+        embed.set_thumbnail(url=interaction.user.display_avatar.url)
+        embed.set_footer(text=f"Starblocktown • {interaction.user.display_name}")
+
+        await intro_ch.send(embed=embed)
+        await refresh_sticky_intro_button(interaction.client, intro_ch)
+
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
+        try:
+            await interaction.edit_original_response(
+                content=f"✅ ส่งการ์ดแนะนำตัวและรับยศ **{cfg['emoji']} {cfg['label']}** แล้วครับ ({schedule_line})",
+                view=self,
+            )
+        except discord.NotFound:
+            pass
+
+    @discord.ui.button(label="ชาย", style=discord.ButtonStyle.primary, emoji="👨", row=2)
+    async def pick_male(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._finalize_intro(interaction, "male")
+
+    @discord.ui.button(label="หญิง", style=discord.ButtonStyle.danger, emoji="👩", row=2)
+    async def pick_female(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._finalize_intro(interaction, "female")
+
+    @discord.ui.button(label="เพศที่ 3", style=discord.ButtonStyle.secondary, emoji="🌈", row=2)
+    async def pick_lgbtq(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._finalize_intro(interaction, "lgbtq")
+
+
+class IntroStickyView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="กดกรอกแนะนำตัว",
+        style=discord.ButtonStyle.success,
+        emoji="🪪",
+        custom_id="intro_panel:open_modal",
+    )
+    async def open_intro_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await interaction.response.send_modal(IntroFormModal())
+        except discord.NotFound:
+            pass
+
+
+# ==========================================
+# Voice Channel System
+# ==========================================
+def build_voice_overwrites(
+    guild: discord.Guild,
+    owner: discord.Member,
+    mode: str,
+    friend_ids: list[int] | None = None,
+) -> dict[discord.abc.Snowflake, discord.PermissionOverwrite]:
+    friend_set = set(friend_ids or [])
+
+    if mode == "public":
+        default_perm = discord.PermissionOverwrite(view_channel=True, connect=True, speak=True)
+    else:
+        default_perm = discord.PermissionOverwrite(view_channel=True, connect=False, speak=True)
+
+    overwrites: dict[discord.abc.Snowflake, discord.PermissionOverwrite] = {
+        guild.default_role: default_perm,
+        owner: discord.PermissionOverwrite(
+            view_channel=True,
+            connect=True,
+            speak=True,
+            manage_channels=True,
+            move_members=True,
+        ),
+    }
+
+    if guild.me:
+        overwrites[guild.me] = discord.PermissionOverwrite(
+            view_channel=True,
+            connect=True,
+            speak=True,
+            manage_channels=True,
+            move_members=True,
+        )
+
+    if mode == "friends":
+        for fid in friend_set:
+            if fid == owner.id:
+                continue
+            member = guild.get_member(fid)
+            target = member if member is not None else discord.Object(id=fid)
+            overwrites[target] = discord.PermissionOverwrite(
+                view_channel=True,
+                connect=True,
+                speak=True,
+            )
+
+    return overwrites
+
+
+async def create_voice_room_for_user(
+    interaction: discord.Interaction,
+    room_name: str,
+    mode: str,
+    friend_ids: list[int] | None = None,
+) -> tuple[bool, str]:
+    guild = interaction.guild
+    if guild is None or not isinstance(interaction.user, discord.Member):
+        return False, "❌ ใช้งานได้เฉพาะในเซิร์ฟเวอร์ครับ"
+
+    async with voice_lock:
+        if count_user_voice_rooms(interaction.user.id) >= MAX_VOICE_ROOMS_PER_USER:
+            return False, f"❌ คุณสร้างห้องเสียงได้สูงสุด **{MAX_VOICE_ROOMS_PER_USER} ห้อง** ต่อ 1 บัญชีครับ"
+
+        clean_title = (room_name.strip() or f"ห้องของ {interaction.user.display_name}")[:90]
+
+        category: discord.CategoryChannel | None = None
+        if VOICE_CATEGORY_ID:
+            cat_obj = guild.get_channel(VOICE_CATEGORY_ID)
+            if isinstance(cat_obj, discord.CategoryChannel):
+                category = cat_obj
+
+        overwrites = build_voice_overwrites(guild, interaction.user, mode, friend_ids)
+        try:
+            vc = await guild.create_voice_channel(
+                name=clean_title,
+                category=category,
+                overwrites=overwrites,
+                reason=f"Custom voice room by {interaction.user} ({mode})",
+            )
+        except discord.Forbidden:
+            return False, "❌ บอทไม่มีสิทธิ์สร้าง Voice Channel ครับ"
+        except discord.HTTPException as e:
+            return False, f"❌ สร้างห้องเสียงไม่สำเร็จ: {e}"
+
+        now = time.time()
+        managed_voice_rooms[vc.id] = {
+            "owner_id": interaction.user.id,
+            "mode": mode,
+            "empty_since": now,
+            "created_at": now,
+        }
+
+    mode_text = MODE_LABELS.get(mode, mode)
+    await send_channel_log(
+        interaction.client,
+        VOICE_LOG_CHANNEL_ID,
+        f"Voice room created: {vc.mention} (`{vc.name}`) by {interaction.user.mention} | mode={mode}",
+    )
+
+    if isinstance(interaction.channel, discord.abc.Messageable):
+        try:
+            await interaction.channel.send(
+                f"✅ {interaction.user.mention} สร้างห้องเสียง {vc.mention} โหมด **{mode_text}** แล้วครับ (ลบอัตโนมัติถ้าว่างครบ 1 ชม.)",
+                delete_after=ROOM_NOTICE_DELETE_SECONDS,
+            )
+        except discord.HTTPException:
+            pass
+
+    return True, f"✅ สร้างห้องเสียง {vc.mention} โหมด **{mode_text}** เรียบร้อยแล้ว! (ลบอัตโนมัติถ้าว่างครบ 1 ชม.)"
+
+
+class VoiceRoomNameModal(discord.ui.Modal):
+    room_title = discord.ui.TextInput(
+        label="ชื่อห้องเสียง",
+        placeholder="เช่น ตี้ฟาร์ม / คุยเล่น / ห้องส่วนตัว",
+        required=False,
+        max_length=90,
+    )
+
+    def __init__(self, mode: str):
+        super().__init__(title=f"สร้างห้องเสียง — {MODE_LABELS.get(mode, mode)}")
+        self.mode = mode
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if self.mode == "friends":
+            pending_voice_setup[interaction.user.id] = {
+                "title": (self.room_title.value or "").strip(),
+                "mode": "friends",
+                "friend_ids": [],
+            }
+            await interaction.response.send_message(
+                f"👥 {interaction.user.mention} เลือกเพื่อนที่ต้องการให้เข้าห้องเสียงได้ด้านล่าง แล้วกด **ยืนยันสร้างห้อง** ครับ:",
+                view=FriendSelectView(interaction.user.id),
+                delete_after=ROOM_NOTICE_DELETE_SECONDS,
+            )
+            return
+
+        _, msg = await create_voice_room_for_user(
+            interaction=interaction,
+            room_name=self.room_title.value or "",
+            mode=self.mode,
+        )
+        await interaction.response.send_message(f"{interaction.user.mention} {msg}", delete_after=ROOM_NOTICE_DELETE_SECONDS)
+
+
+class FriendUserSelect(discord.ui.UserSelect):
+    def __init__(self, owner_id: int):
+        super().__init__(
+            placeholder="เลือกเพื่อนที่ให้เข้าห้องเสียงได้ (สูงสุด 20 คน)...",
+            min_values=1,
+            max_values=20,
+        )
+        self.owner_id = owner_id
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("❌ เมนูนี้ไม่ใช่ของคุณครับ", delete_after=ROOM_NOTICE_DELETE_SECONDS)
+            return
+        setup = pending_voice_setup.setdefault(
+            self.owner_id,
+            {"title": "", "mode": "friends", "friend_ids": []},
+        )
+        setup["friend_ids"] = [u.id for u in self.values]
+        await interaction.response.send_message(
+            f"✅ {interaction.user.mention} เลือกเพื่อนแล้ว **{len(setup['friend_ids'])} คน** — กดปุ่ม **ยืนยันสร้างห้อง** ได้เลยครับ",
+            delete_after=ROOM_NOTICE_DELETE_SECONDS,
+        )
+
+
+class FriendSelectView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=180)
+        self.owner_id = owner_id
+        self.add_item(FriendUserSelect(owner_id))
+
+    @discord.ui.button(label="ยืนยันสร้างห้อง", style=discord.ButtonStyle.success, emoji="🎙️")
+    async def confirm_create(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("❌ ปุ่มนี้ไม่ใช่ของคุณครับ", delete_after=ROOM_NOTICE_DELETE_SECONDS)
+            return
+
+        setup = pending_voice_setup.pop(
+            self.owner_id,
+            {"title": "", "mode": "friends", "friend_ids": []},
+        )
+        _, msg = await create_voice_room_for_user(
+            interaction=interaction,
+            room_name=setup.get("title", ""),
+            mode="friends",
+            friend_ids=setup.get("friend_ids", []),
+        )
+        await interaction.response.send_message(f"{interaction.user.mention} {msg}", delete_after=ROOM_NOTICE_DELETE_SECONDS)
+
+
+class VoiceModeSelect(discord.ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(
+                label="1. อยู่คนเดียว",
+                description="สร้างห้องให้เข้าได้เฉพาะตัวคุณเอง",
+                value="solo",
+                emoji="🧍",
+            ),
+            discord.SelectOption(
+                label="2. กำหนดเพื่อนเข้าได้",
+                description="เลือกเพื่อนที่อนุญาตให้เข้าห้องเสียงได้",
+                value="friends",
+                emoji="👥",
+            ),
+            discord.SelectOption(
+                label="3. ล็อกเป็นส่วนตัว",
+                description="ล็อกห้องไว้ก่อน ยังไม่เปิดให้คนอื่นเข้า",
+                value="locked",
+                emoji="🔒",
+            ),
+            discord.SelectOption(
+                label="4. เปิดให้คนเข้าทั้งดิส",
+                description="ใครในเซิร์ฟเวอร์ก็เข้ามาในห้องเสียงได้",
+                value="public",
+                emoji="🌐",
+            ),
+        ]
+        super().__init__(
+            placeholder="🎙️ เลือกโหมดการสร้าง Voice Channel...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            custom_id="voice_room:mode_select",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        if count_user_voice_rooms(interaction.user.id) >= MAX_VOICE_ROOMS_PER_USER:
+            await interaction.response.send_message(
+                f"❌ {interaction.user.mention} คุณมีห้องเสียงครบโควตาสูงสุด **{MAX_VOICE_ROOMS_PER_USER} ห้อง** แล้วครับ",
+                delete_after=ROOM_NOTICE_DELETE_SECONDS,
+            )
+            return
+
+        await interaction.response.send_modal(VoiceRoomNameModal(mode=self.values[0]))
+
+
+class VoiceRoomPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(VoiceModeSelect())
+
+
+async def empty_voice_room_cleaner(client: discord.Client) -> None:
+    await client.wait_until_ready()
+    while not client.is_closed():
+        try:
+            now = time.time()
+            to_delete: list[int] = []
+
+            async with voice_lock:
+                for channel_id, info in list(managed_voice_rooms.items()):
+                    ch = client.get_channel(channel_id)
+                    if ch is None:
+                        try:
+                            ch = await client.fetch_channel(channel_id)
+                        except discord.NotFound:
+                            managed_voice_rooms.pop(channel_id, None)
+                            continue
+                        except discord.HTTPException:
+                            continue
+
+                    if not isinstance(ch, discord.VoiceChannel):
+                        managed_voice_rooms.pop(channel_id, None)
+                        continue
+
+                    if count_human_members(ch) == 0:
+                        if info.get("empty_since") is None:
+                            info["empty_since"] = now
+                        elif (now - float(info["empty_since"])) >= EMPTY_ROOM_DELETE_SECONDS:
+                            to_delete.append(channel_id)
+                    else:
+                        info["empty_since"] = None
+
+                for channel_id in to_delete:
+                    managed_voice_rooms.pop(channel_id, None)
+                    ch = client.get_channel(channel_id)
+                    if isinstance(ch, discord.VoiceChannel):
+                        room_title = ch.name
+                        try:
+                            await ch.delete(reason="Auto-delete empty voice channel after 1 hour")
+                            await send_channel_log(
+                                client,
+                                VOICE_LOG_CHANNEL_ID,
+                                f"Deleted empty voice channel: `{room_title}`",
+                            )
+                        except discord.HTTPException:
+                            pass
+        except Exception:
+            pass
+
+        await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+
+
+# ==========================================
+# Anti-Spam, Link Filter & Attachment Guard
+# ==========================================
+def _has_blocked_link(content: str) -> bool:
+    for match in URL_REGEX.finditer(content):
+        url_lower = match.group(0).lower()
+        if "discord.gg/" in url_lower or "discord.com/invite/" in url_lower:
+            return True
+        if not any(domain in url_lower for domain in ALLOWED_DOMAINS):
+            return True
+    return False
+
+
+def _has_dangerous_attachment(message: discord.Message) -> bool:
+    for att in message.attachments:
+        fname = (att.filename or "").lower().strip()
+        if any(fname.endswith(ext) for ext in DANGEROUS_EXTENSIONS):
+            return True
+    return False
+
+
+async def _purge_spam_messages(
+    channel: discord.abc.Messageable,
+    message: discord.Message,
+    ids_to_delete: list[int],
+) -> None:
+    if isinstance(channel, discord.TextChannel) and ids_to_delete:
+        try:
+            await channel.delete_messages([discord.Object(id=mid) for mid in ids_to_delete])
+            return
+        except discord.HTTPException:
+            for mid in ids_to_delete:
+                try:
+                    await channel.get_partial_message(mid).delete()
+                except discord.HTTPException:
+                    pass
+            return
+
+    try:
+        await message.delete()
+    except discord.HTTPException:
+        pass
+
+
+async def handle_anti_spam(client: discord.Client, message: discord.Message) -> bool:
+    if message.guild is None or not isinstance(message.author, discord.Member):
+        return False
+    if is_admin(message.author):
+        return False
+
+    content = (message.content or "").strip()
+
+    if _has_dangerous_attachment(message):
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+        if isinstance(message.channel, discord.abc.Messageable):
+            try:
+                await message.channel.send(
+                    f"🚫 {message.author.mention} ไม่อนุญาตให้ส่งไฟล์โปรแกรม/ไฟล์อันตรายในเซิร์ฟเวอร์ครับ",
+                    delete_after=10,
+                )
+            except discord.HTTPException:
+                pass
+        return True
+
+    if content and _has_blocked_link(content):
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
+        if isinstance(message.channel, discord.abc.Messageable):
+            try:
+                await message.channel.send(
+                    f"🚫 {message.author.mention} ไม่อนุญาตให้ส่งลิงก์ภายนอกหรือลิงก์เชิญเซิร์ฟเวอร์อื่นครับ",
+                    delete_after=10,
+                )
+            except discord.HTTPException:
+                pass
+        return True
+
+    now = time.time()
+    key = (message.guild.id, message.author.id)
+    q = user_msg_times[key]
+    q.append(now)
+
+    recent_ids = user_recent_msg_ids[key]
+    recent_ids.append((message.id, now))
+
+    while q and (now - q[0]) > SPAM_WINDOW_SECONDS:
+        q.popleft()
+    while recent_ids and (now - recent_ids[0][1]) > SPAM_WINDOW_SECONDS:
+        recent_ids.popleft()
+
+    repeat_count = 1
+    prev = user_last_msg.get(key)
+    if prev and prev[0] == content and content and (now - prev[2]) <= SPAM_WINDOW_SECONDS:
+        repeat_count = prev[1] + 1
+    user_last_msg[key] = (content, repeat_count, now)
+
+    is_flood = len(q) > SPAM_MAX_MESSAGES
+    is_repeat_spam = repeat_count >= 4
+
+    if not (is_flood or is_repeat_spam):
+        return False
+
+    ids_to_delete = [mid for mid, ts in recent_ids if (now - ts) <= SPAM_WINDOW_SECONDS]
+    q.clear()
+    recent_ids.clear()
+    user_last_msg.pop(key, None)
+
+    await _purge_spam_messages(message.channel, message, ids_to_delete)
+
+    user_spam_strikes[key] += 1
+    strike = user_spam_strikes[key]
+    reason_label = "พิมพ์ข้อความรัวเกินกำหนด" if is_flood else "ส่งข้อความซ้ำถี่เกินกำหนด"
+
+    if strike >= MAX_SPAM_STRIKES_BEFORE_BAN:
+        user_spam_strikes.pop(key, None)
+        punish_text = f"กวาดข้อความรอบนี้และแบนออกจากเซิร์ฟเวอร์ (ทำซ้ำรอบที่ {strike})"
+        try:
+            await message.author.ban(reason=f"Repeat spam/flood strike #{strike}")
+        except discord.Forbidden:
+            punish_text = "กวาดข้อความรอบนี้ (บอทไม่มีสิทธิ์แบนสมาชิกยศสูงกว่า)"
+        except discord.HTTPException:
+            pass
+    else:
+        punish_text = f"กวาดข้อความรอบนี้และปิดปาก {SPAM_TIMEOUT_MINUTES} นาที (รอบที่ {strike}/{MAX_SPAM_STRIKES_BEFORE_BAN} — ทำซ้ำอีกรอบแบนทันที)"
+        if SPAM_TIMEOUT_MINUTES > 0:
+            try:
+                until_dt = discord.utils.utcnow() + dt.timedelta(minutes=SPAM_TIMEOUT_MINUTES)
+                await message.author.timeout(until_dt, reason=f"Anti-spam strike #{strike}")
+            except discord.Forbidden:
+                punish_text = f"กวาดข้อความรอบนี้ (บอทไม่มีสิทธิ์ปิดปากสมาชิกยศสูงกว่า • รอบที่ {strike}/{MAX_SPAM_STRIKES_BEFORE_BAN})"
+            except discord.HTTPException:
+                pass
+
+    if isinstance(message.channel, discord.abc.Messageable):
+        try:
+            await message.channel.send(
+                f"⚠️ {message.author.mention} ตรวจพบการยิงแชท/สแปม ระบบดำเนินการ **{punish_text}** ครับ",
+                delete_after=10,
+            )
+        except discord.HTTPException:
+            pass
+
+    await send_channel_log(
+        client,
+        SPAM_LOG_CHANNEL_ID,
+        f"Anti-spam action on {message.author.mention} (`{message.author.id}`) in {message.channel.mention} | strike={strike}",
+    )
+    return True
+
+
+# ==========================================
+# Top Donator GIF Renderer
+# ==========================================
+_font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+_thai_font_path: str | None = None
+_latin_font_path: str | None = None
+
+
+def _find_first_font(candidates: list[str], sample_ch: str) -> str | None:
+    for p in candidates:
+        if os.path.exists(p):
+            try:
+                f = ImageFont.truetype(p, 24)
+                m = f.getmask(sample_ch)
+                if m.size[0] > 0 and m.size[1] > 0:
+                    return p
+            except Exception:
+                continue
+    for p in candidates:
+        if os.path.exists(p):
+            try:
+                ImageFont.truetype(p, 24)
+                return p
+            except Exception:
+                continue
+    return None
+
+
+def _ensure_fonts_ready() -> None:
+    global _thai_font_path, _latin_font_path
+    if _thai_font_path is None:
+        _thai_font_path = _find_first_font(THAI_FONT_CANDIDATES, "ก")
+    if _latin_font_path is None:
+        _latin_font_path = _find_first_font(LATIN_FONT_CANDIDATES, "1")
+
+
+def _get_font_for_script(is_thai: bool, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    _ensure_fonts_ready()
+    chosen_path = _thai_font_path if is_thai else _latin_font_path
+    if not chosen_path:
+        chosen_path = _latin_font_path or _thai_font_path
+    if not chosen_path:
+        return ImageFont.load_default()
+
+    sz = max(10, int(size))
+    key = (chosen_path, sz)
+    f = _font_cache.get(key)
+    if f is None:
+        try:
+            f = ImageFont.truetype(chosen_path, sz)
+            _font_cache[key] = f
+        except Exception:
+            return ImageFont.load_default()
+    return f
+
+
+def _is_thai_char(ch: str) -> bool:
+    code = ord(ch)
+    return 0x0E00 <= code <= 0x0E7F
+
+
+def _build_runs(text: str, size: int) -> tuple[int, list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]]]:
+    runs: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]] = []
+    total_w = 0
+
+    for ch in text:
+        if ch in (
+            "\u0E31", "\u0E34", "\u0E35", "\u0E36", "\u0E37", "\u0E38", "\u0E39", "\u0E3A",
+            "\u0E47", "\u0E48", "\u0E49", "\u0E4A", "\u0E4B", "\u0E4C", "\u0E4D", "\u0E4E",
+        ):
+            f = _get_font_for_script(True, size)
+            if runs and runs[-1][1] == f:
+                runs[-1] = (runs[-1][0] + ch, f)
+            else:
+                runs.append((ch, f))
+            continue
+
+        is_th = _is_thai_char(ch)
+        f = _get_font_for_script(is_th, size)
+        bbox = f.getbbox(ch)
+        adv = max(0, int(bbox[2] - bbox[0])) if bbox else 0
+        if adv == 0 and ch == " ":
+            adv = max(4, size // 3)
+        elif adv == 0:
+            adv = max(6, size // 2)
+
+        if runs and runs[-1][1] == f:
+            runs[-1] = (runs[-1][0] + ch, f)
+        else:
+            runs.append((ch, f))
+        total_w += adv
+
+    return total_w, runs
+
+
+def _fit_mixed_runs(
+    text: str,
+    max_width: int,
+    start_size: int,
+    min_size: int = 11,
+) -> list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]]:
+    clean = (text or "").strip() or "-"
+    size = start_size
+    while size >= min_size:
+        w, runs = _build_runs(clean, size)
+        if w <= max_width:
+            return runs
+        size -= 1
+
+    trimmed = clean
+    while len(trimmed) > 1:
+        trimmed = trimmed[:-1]
+        cand = trimmed + "…"
+        w, runs = _build_runs(cand, min_size)
+        if w <= max_width:
+            return runs
+
+    _, runs = _build_runs(trimmed, min_size)
+    return runs
+
+
+def _draw_mixed_center(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    runs: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]],
+    fill: str,
+    outline: str = "#090D16",
+    outline_w: int = 2,
+) -> None:
+    if not runs:
+        return
+    total_w = 0
+    for seg, f in runs:
+        bbox = f.getbbox(seg)
+        total_w += max(0, int(bbox[2] - bbox[0])) if bbox else 0
+
+    cur_x = cx - total_w / 2.0
+    for seg, f in runs:
+        bbox = f.getbbox(seg)
+        seg_w = max(0, int(bbox[2] - bbox[0])) if bbox else 0
+        for dx in range(-outline_w, outline_w + 1):
+            for dy in range(-outline_w, outline_w + 1):
+                if dx != 0 or dy != 0:
+                    draw.text((cur_x + dx, cy + dy), seg, fill=outline, font=f, anchor="lm")
+        draw.text((cur_x, cy), seg, fill=fill, font=f, anchor="lm")
+        cur_x += seg_w
+
+
+def make_circular_avatar(avatar_bytes: bytes | None, size: int) -> Image.Image:
+    size = max(16, int(size))
+    if avatar_bytes:
+        try:
+            with Image.open(BytesIO(avatar_bytes)) as av:
+                av_rgba = av.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+        except Exception:
+            av_rgba = Image.new("RGBA", (size, size), (45, 50, 72, 255))
+    else:
+        av_rgba = Image.new("RGBA", (size, size), (45, 50, 72, 255))
+
+    mask = Image.new("L", (size, size), 0)
+    mdraw = ImageDraw.Draw(mask)
+    mdraw.ellipse((0, 0, size - 1, size - 1), fill=255)
+
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(av_rgba, (0, 0), mask)
+    return out
+
+
+def draw_rank_badge(draw: ImageDraw.ImageDraw, bx: float, by: float, radius: float, rank_num: int, theme: dict[str, Any]):
+    rib_top = by + radius * 0.35
+    rib_bot = by + radius * 2.15
+    rib_notch = rib_bot - radius * 0.42
+
+    left_rib = [
+        (bx - radius * 0.78, rib_top),
+        (bx - radius * 0.04, rib_top),
+        (bx - radius * 0.12, rib_bot),
+        (bx - radius * 0.48, rib_notch),
+        (bx - radius * 0.92, rib_bot),
+    ]
+    right_rib = [
+        (bx + radius * 0.04, rib_top),
+        (bx + radius * 0.78, rib_top),
+        (bx + radius * 0.92, rib_bot),
+        (bx + radius * 0.48, rib_notch),
+        (bx + radius * 0.12, rib_bot),
+    ]
+    left_shadow = [(x - 1, y + 3) for (x, y) in left_rib]
+    right_shadow = [(x + 1, y + 3) for (x, y) in right_rib]
+    draw.polygon(left_shadow, fill=theme["outer_dark"])
+    draw.polygon(right_shadow, fill=theme["outer_dark"])
+
+    draw.polygon(left_rib, fill=theme["ribbon"], outline=theme["ribbon_edge"])
+    draw.polygon(right_rib, fill=theme["ribbon"], outline=theme["ribbon_edge"])
+
+    draw.ellipse(
+        (bx - radius * 0.32, by + radius * 0.62, bx + radius * 0.32, by + radius * 1.15),
+        fill=theme["mid_metal"],
+        outline=theme["outer_dark"],
+        width=2,
+    )
+
+    draw.ellipse((bx - radius - 1, by - radius + 3, bx + radius + 1, by + radius + 4), fill=theme["outer_dark"])
+    draw.ellipse((bx - radius, by - radius, bx + radius, by + radius), fill=theme["bright_metal"], outline=theme["outer_dark"], width=2)
+    inner_r = radius * 0.76
+    draw.ellipse((bx - inner_r, by - inner_r, bx + inner_r, by + inner_r), fill=theme["medal_bg"], outline=theme["medal_inner"], width=2)
+
+    num_font = _get_font_for_script(False, max(16, int(radius * 1.25)))
+    label = str(rank_num)
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            if dx != 0 or dy != 0:
+                draw.text((bx + dx, by + dy), label, fill=theme["outer_dark"], font=num_font, anchor="mm")
+    draw.text((bx, by), label, fill="#FFFFFF", font=num_font, anchor="mm")
+
+
+def build_top_overlay(
+    canvas_w: int,
+    canvas_h: int,
+    rank_entries: dict[int, dict[str, Any]],
+) -> Image.Image:
+    overlay = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    base_circle_size = int(canvas_w * 0.135)
+    max_label_w = int(canvas_w * 0.22)
+    name_size = max(13, int(canvas_h * 0.036))
+    amount_size = max(12, int(canvas_h * 0.032))
+
+    for slot in VISUAL_SLOTS:
+        rank_num = slot["rank_target"]
+        theme = RANK_BADGE_THEME.get(rank_num, RANK_BADGE_THEME[3])
+        avatar_size = max(24, int(base_circle_size * theme["scale"]))
+        ring_thick = max(10, int(avatar_size * 0.11))
+        r0 = (avatar_size + ring_thick * 2) / 2.0
+
+        cx = canvas_w * slot["x"]
+        cy = canvas_h * slot["y"]
+
+        entry = rank_entries.get(rank_num)
+        av_bytes = entry.get("avatar_bytes") if entry else None
+        name_text = str(entry.get("name", "-")) if entry else "-"
+        amount_text = str(entry.get("amount_text", "0 บาท")) if entry else "0 บาท"
+
+        if av_bytes:
+            circ_av = make_circular_avatar(av_bytes, avatar_size)
+            paste_x = int(round(cx - avatar_size / 2.0))
+            paste_y = int(round(cy - avatar_size / 2.0))
+            overlay.paste(circ_av, (paste_x, paste_y), circ_av)
+
+        angle = math.radians(-30)
+        badge_dist = r0 * 1.04
+        bx = cx + badge_dist * math.cos(angle)
+        by = cy + badge_dist * math.sin(angle)
+        badge_r = max(17.0, avatar_size * 0.175)
+        draw_rank_badge(draw, bx=bx, by=by, radius=badge_r, rank_num=rank_num, theme=theme)
+
+        name_cy = canvas_h * slot["name_y"]
+        amount_cy = canvas_h * slot["amt_y"]
+
+        name_runs = _fit_mixed_runs(name_text, max_label_w, name_size, min_size=11)
+        amt_runs = _fit_mixed_runs(amount_text, max_label_w, amount_size, min_size=10)
+
+        _draw_mixed_center(draw, cx, name_cy, name_runs, fill="#FFFFFF", outline="#090D16", outline_w=2)
+        _draw_mixed_center(draw, cx, amount_cy, amt_runs, fill=theme["bright_metal"], outline="#090D16", outline_w=2)
+
+    return overlay
+
+
+def _render_leaderboard_gif_sync(rank_entries: dict[int, dict[str, Any]]) -> bool:
+    if not os.path.exists(TEMPLATE_PATH):
+        logger.warning("Template GIF not found at %s", TEMPLATE_PATH)
+        return False
+
+    try:
+        _ensure_fonts_ready()
+        with Image.open(TEMPLATE_PATH) as src_gif:
+            orig_w, orig_h = src_gif.size
+            if orig_w > MAX_GIF_WIDTH:
+                scale = MAX_GIF_WIDTH / float(orig_w)
+                target_w = MAX_GIF_WIDTH
+                target_h = max(1, int(round(orig_h * scale)))
+            else:
+                target_w, target_h = orig_w, orig_h
+
+            top_layer = build_top_overlay(target_w, target_h, rank_entries)
+
+            raw_frames: list[tuple[Image.Image, int]] = []
+            default_dur = int(src_gif.info.get("duration", 80) or 80)
+
+            for frame in ImageSequence.Iterator(src_gif):
+                duration = max(20, int(frame.info.get("duration", default_dur) or default_dur))
+                rgba_frame = frame.convert("RGBA")
+                if (rgba_frame.width, rgba_frame.height) != (target_w, target_h):
+                    rgba_frame = rgba_frame.resize((target_w, target_h), Image.Resampling.BILINEAR)
+                rgb_frame = Image.alpha_composite(rgba_frame, top_layer).convert("RGB")
+                raw_frames.append((rgb_frame, duration))
+
+        if not raw_frames:
+            return False
+
+        if len(raw_frames) > MAX_GIF_FRAMES:
+            step = len(raw_frames) / float(MAX_GIF_FRAMES)
+            sampled: list[tuple[Image.Image, int]] = []
+            idx_f = 0.0
+            while int(idx_f) < len(raw_frames) and len(sampled) < MAX_GIF_FRAMES:
+                start_i = int(idx_f)
+                next_i = min(len(raw_frames), int(idx_f + step))
+                seg_dur = sum(raw_frames[k][1] for k in range(start_i, max(start_i + 1, next_i)))
+                sampled.append((raw_frames[start_i][0], max(40, seg_dur)))
+                idx_f += step
+            frames_to_save = sampled
+        else:
+            frames_to_save = raw_frames
+
+        images = [img.copy() for img, _ in frames_to_save]
+        durations = [dur for _, dur in frames_to_save]
+
+        images[0].save(
+            OUTPUT_PATH,
+            save_all=True,
+            append_images=images[1:],
+            duration=durations,
+            loop=0,
+            disposal=2,
+            optimize=True,
+        )
+        return True
+    except Exception:
+        logger.exception("Failed to render animated GIF leaderboard from %s", TEMPLATE_PATH)
+        return False
 
 
 # ==========================================
@@ -556,7 +1863,7 @@ def build_review_board_view(staff_id: int) -> discord.ui.View:
 
 
 # ==========================================
-# Shop / Topup / Gacha Helpers & Views
+# Database & Economy Helpers
 # ==========================================
 def get_gif_for_step(base_rolls: int, step_index: int) -> str:
     if base_rolls >= 5 and step_index == 1:
@@ -579,13 +1886,6 @@ def format_reward_emoji(client: discord.Client, reward: dict) -> str:
     return reward.get("fallback_emoji", "🎁")
 
 
-def generate_redeem_code() -> str:
-    alphabet = string.ascii_uppercase + string.digits
-    part1 = "".join(secrets.choice(alphabet) for _ in range(4))
-    part2 = "".join(secrets.choice(alphabet) for _ in range(4))
-    return f"SB-{part1}-{part2}"
-
-
 def is_valid_truemoney_voucher(url: str) -> bool:
     return bool(re.match(r"^https://gift\.truemoney\.com/campaign/\?v=[A-Za-z0-9_-]+$", url.strip()))
 
@@ -599,6 +1899,19 @@ db.execute("CREATE TABLE IF NOT EXISTS balances (user_id INTEGER PRIMARY KEY, ba
 db.execute("CREATE TABLE IF NOT EXISTS rp_balances (user_id INTEGER PRIMARY KEY, rp INTEGER NOT NULL DEFAULT 0)")
 db.execute("CREATE TABLE IF NOT EXISTS gacha_pity (user_id INTEGER PRIMARY KEY, pity_count INTEGER NOT NULL DEFAULT 0)")
 db.execute(
+    "CREATE TABLE IF NOT EXISTS topup_history ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "user_id INTEGER NOT NULL, "
+    "amount INTEGER NOT NULL, "
+    "month_key TEXT NOT NULL, "
+    "created_at REAL NOT NULL)"
+)
+db.execute(
+    "CREATE TABLE IF NOT EXISTS bot_state ("
+    "key TEXT PRIMARY KEY, "
+    "value TEXT NOT NULL)"
+)
+db.execute(
     "CREATE TABLE IF NOT EXISTS orders ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT, "
     "user_id INTEGER, mc_name TEXT, item_name TEXT, price INTEGER, status TEXT)"
@@ -606,15 +1919,6 @@ db.execute(
 order_cols = [row[1] for row in db.execute("PRAGMA table_info(orders)").fetchall()]
 if "mc_name" not in order_cols:
     db.execute("ALTER TABLE orders ADD COLUMN mc_name TEXT")
-
-db.execute(
-    "CREATE TABLE IF NOT EXISTS gacha_codes ("
-    "code TEXT PRIMARY KEY, "
-    "user_id INTEGER NOT NULL, "
-    "rewards_text TEXT NOT NULL, "
-    "claimed INTEGER NOT NULL DEFAULT 0, "
-    "created_at REAL NOT NULL)"
-)
 
 db.execute(
     "CREATE TABLE IF NOT EXISTS penalty_state ("
@@ -626,8 +1930,184 @@ db.execute(
 )
 db.commit()
 
-user_locks: dict[int, asyncio.Lock] = {}
-active_tickets: dict[int, dict] = {}
+
+def get_bot_state(key: str, default: str = "") -> str:
+    row = db.execute("SELECT value FROM bot_state WHERE key = ?", (key,)).fetchone()
+    return str(row[0]) if row else default
+
+
+def set_bot_state(key: str, value: str) -> None:
+    db.execute(
+        "INSERT INTO bot_state (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = ?",
+        (key, value, value),
+    )
+    db.commit()
+
+
+def get_current_month_key() -> str:
+    return dt.datetime.now().astimezone().strftime("%Y-%m")
+
+
+def get_current_month_tag() -> str:
+    return dt.datetime.now().astimezone().strftime("%m/%Y")
+
+
+def record_topup_history(user_id: int, amount: int) -> None:
+    if amount <= 0:
+        return
+    db.execute(
+        "INSERT INTO topup_history (user_id, amount, month_key, created_at) VALUES (?, ?, ?, ?)",
+        (user_id, int(amount), get_current_month_key(), time.time()),
+    )
+    db.commit()
+
+
+def reset_user_topup_history(user_id: int, month_key: str | None = None) -> None:
+    if month_key:
+        db.execute("DELETE FROM topup_history WHERE user_id = ? AND month_key = ?", (user_id, month_key))
+    else:
+        db.execute("DELETE FROM topup_history WHERE user_id = ?", (user_id,))
+    db.commit()
+
+
+def get_monthly_top_donators(month_key: str, limit: int = 3) -> list[tuple[int, int]]:
+    rows = db.execute(
+        "SELECT user_id, SUM(amount) AS total_amt "
+        "FROM topup_history "
+        "WHERE month_key = ? AND amount > 0 "
+        "GROUP BY user_id "
+        "ORDER BY total_amt DESC, user_id ASC "
+        "LIMIT ?",
+        (month_key, limit),
+    ).fetchall()
+    return [(int(r[0]), int(r[1])) for r in rows if r[1] and int(r[1]) > 0]
+
+
+async def fetch_rank_entries(
+    client: discord.Client,
+    guild: discord.Guild | None,
+    top_entries: list[tuple[int, int]],
+) -> dict[int, dict[str, Any]]:
+    rank_entries: dict[int, dict[str, Any]] = {}
+    for idx, (user_id, total_amt) in enumerate(top_entries[:3], start=1):
+        target_user: discord.User | discord.Member | None = None
+        if guild is not None:
+            target_user = guild.get_member(user_id)
+        if target_user is None:
+            target_user = client.get_user(user_id)
+        if target_user is None:
+            try:
+                target_user = await client.fetch_user(user_id)
+            except discord.HTTPException:
+                target_user = None
+
+        display_name = target_user.display_name if target_user else f"User {user_id}"
+        av_bytes: bytes | None = None
+        if target_user is not None:
+            try:
+                av_asset = target_user.display_avatar.with_size(256)
+                av_bytes = await av_asset.read()
+            except Exception:
+                av_bytes = None
+
+        rank_entries[idx] = {
+            "name": display_name,
+            "amount_text": f"{total_amt:,} บาท",
+            "avatar_bytes": av_bytes,
+        }
+
+    return rank_entries
+
+
+async def clear_old_top_donator_messages(
+    client: discord.Client,
+    channel: discord.abc.Messageable,
+    clear_all_old: bool = True,
+) -> None:
+    last_msg_id_str = get_bot_state("top_donator_last_msg_id", "")
+    if last_msg_id_str.isdigit():
+        try:
+            old_msg = await channel.fetch_message(int(last_msg_id_str))
+            await old_msg.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    if clear_all_old and hasattr(channel, "history"):
+        try:
+            async for msg in channel.history(limit=25):
+                if client.user and msg.author.id == client.user.id:
+                    if "TOP DONATOR" in (msg.content or "") or msg.attachments:
+                        try:
+                            await msg.delete()
+                        except discord.HTTPException:
+                            pass
+        except discord.HTTPException:
+            pass
+
+
+async def publish_top_donator_board(
+    client: discord.Client,
+    guild: discord.Guild | None = None,
+    clear_all_old: bool = True,
+) -> tuple[bool, str]:
+    async with top_board_lock:
+        month_key = get_current_month_key()
+        month_tag = get_current_month_tag()
+
+        top_channel = client.get_channel(TOP_DONATOR_CHANNEL_ID)
+        if top_channel is None:
+            try:
+                top_channel = await client.fetch_channel(TOP_DONATOR_CHANNEL_ID)
+            except discord.HTTPException:
+                top_channel = None
+
+        target_guild = guild or (top_channel.guild if hasattr(top_channel, "guild") else None)
+        top_entries = get_monthly_top_donators(month_key, limit=3)
+        rank_entries = await fetch_rank_entries(client, target_guild, top_entries)
+
+        rendered = await asyncio.to_thread(_render_leaderboard_gif_sync, rank_entries)
+        if rendered and top_channel is not None and isinstance(top_channel, discord.abc.Messageable):
+            if os.path.exists(OUTPUT_PATH):
+                file_size = os.path.getsize(OUTPUT_PATH)
+                if file_size > MAX_DISCORD_GIF_BYTES:
+                    size_mb = file_size / (1024 * 1024)
+                    return False, f"⚠️ ไฟล์ result.gif มีขนาด {size_mb:.1f} MB เกินลิมิตส่ง Discord"
+
+            try:
+                await clear_old_top_donator_messages(client, top_channel, clear_all_old=clear_all_old)
+                sent_msg = await top_channel.send(
+                    content=f"**🏆 TOP DONATOR ประจำเดือน {month_tag}**",
+                    file=discord.File(OUTPUT_PATH, filename="result.gif"),
+                )
+                set_bot_state("top_donator_last_msg_id", str(sent_msg.id))
+                return True, "อัปเดต GIF พร้อมโปรไฟล์ ชื่อ และยอดสะสมเรียบร้อย"
+            except discord.HTTPException as exc:
+                logger.exception("Failed to send Top Donator GIF to channel %s", TOP_DONATOR_CHANNEL_ID)
+                return False, f"⚠️ ส่งเข้า Discord ไม่สำเร็จ: {exc}"
+
+        return False, f"⚠️ ไม่พบไฟล์ {TEMPLATE_PATH} หรือสิทธิ์ห้องไม่พอ"
+
+
+async def monthly_top_donator_scheduler(client: discord.Client) -> None:
+    await client.wait_until_ready()
+    while not client.is_closed():
+        try:
+            now = dt.datetime.now().astimezone()
+            last_day_of_month = calendar.monthrange(now.year, now.month)[1]
+            month_key = now.strftime("%Y-%m")
+
+            if now.day == last_day_of_month and now.hour == 23 and now.minute >= 55:
+                last_auto_month = get_bot_state("top_donator_auto_month", "")
+                if last_auto_month != month_key:
+                    ok, _ = await publish_top_donator_board(client, clear_all_old=True)
+                    if ok:
+                        set_bot_state("top_donator_auto_month", month_key)
+                        logger.info("Auto-updated monthly Top Donator GIF for %s", month_key)
+        except Exception:
+            logger.exception("Error in monthly Top Donator scheduler")
+
+        await asyncio.sleep(30)
 
 
 def get_user_lock(user_id: int) -> asyncio.Lock:
@@ -641,6 +2121,16 @@ def get_user_lock(user_id: int) -> asyncio.Lock:
 def get_balance(user_id: int) -> int:
     row = db.execute("SELECT balance FROM balances WHERE user_id=?", (user_id,)).fetchone()
     return max(0, int(row[0])) if row else 0
+
+
+def set_balance(user_id: int, amount: int) -> None:
+    clean_amt = max(0, int(amount))
+    db.execute(
+        "INSERT INTO balances (user_id, balance) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET balance = ?",
+        (user_id, clean_amt, clean_amt),
+    )
+    db.commit()
 
 
 def add_balance(user_id: int, amount: int):
@@ -668,6 +2158,16 @@ def try_spend_balance(user_id: int, amount: int) -> bool:
 def get_rp(user_id: int) -> int:
     row = db.execute("SELECT rp FROM rp_balances WHERE user_id=?", (user_id,)).fetchone()
     return max(0, int(row[0])) if row else 0
+
+
+def set_rp(user_id: int, amount: int) -> None:
+    clean_rp = max(0, int(amount))
+    db.execute(
+        "INSERT INTO rp_balances (user_id, rp) VALUES (?, ?) "
+        "ON CONFLICT(user_id) DO UPDATE SET rp = ?",
+        (user_id, clean_rp, clean_rp),
+    )
+    db.commit()
 
 
 def add_rp(user_id: int, amount: int):
@@ -728,12 +2228,6 @@ def spin_rp_by_stages(rolls: int) -> list[list[dict]]:
     return stages
 
 
-def is_admin(member: discord.Member) -> bool:
-    if not isinstance(member, discord.Member):
-        return False
-    return member.guild_permissions.administrator or member.get_role(ADMIN_ROLE_ID) is not None
-
-
 def resolve_emoji(client: discord.Client, item: dict):
     emoji_name = item.get("emoji_name")
     if emoji_name:
@@ -741,6 +2235,43 @@ def resolve_emoji(client: discord.Client, item: dict):
         if found:
             return found
     return item.get("fallback_emoji", "🛒")
+
+
+async def grant_discord_rank_role(
+    guild: discord.Guild | None,
+    user_id: int,
+    item_id: str,
+) -> tuple[bool, str]:
+    role_id = RANK_ROLE_IDS.get(item_id)
+    if not role_id:
+        return False, ""
+    if guild is None:
+        return False, "ไม่พบเซิร์ฟเวอร์สำหรับมอบยศ"
+
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.HTTPException:
+            member = None
+
+    if member is None:
+        return False, "ไม่พบสมาชิกในเซิร์ฟเวอร์"
+
+    role = guild.get_role(role_id)
+    if role is None:
+        return False, f"ไม่พบบทบาท ID `{role_id}`"
+
+    if role in member.roles:
+        return True, f"มียศ {role.mention} อยู่แล้ว"
+
+    try:
+        await member.add_roles(role, reason=f"Purchased rank item {item_id} via {SHOP_NAME}")
+        return True, f"ได้รับยศ {role.mention} ในดิสคอร์ดแล้ว"
+    except discord.Forbidden:
+        return False, "บอทไม่มีสิทธิ์มอบยศนี้ (เลื่อนยศบอทให้อยู่สูงกว่ายศที่ซื้อ)"
+    except discord.HTTPException as e:
+        return False, f"มอบยศไม่สำเร็จ: {e}"
 
 
 def _reset_penalty_row(user_id: int):
@@ -884,6 +2415,7 @@ class SlipApproveDetailsModal(discord.ui.Modal, title="✅ กรอกราย
         async with get_user_lock(self.user_id):
             add_balance(self.user_id, self.amount_int)
             add_rp(self.user_id, self.amount_int)
+            record_topup_history(self.user_id, self.amount_int)
 
         embed = self.target_message.embeds[0]
         embed.color = discord.Color.green()
@@ -1071,12 +2603,12 @@ class ApproveSlipView(discord.ui.View):
                     except discord.HTTPException:
                         pass
                     try:
-                        await guild.ban(member, reason=f"ส่งสลิปไม่ถูกต้องซ้ำครบตามเกณฑ์ ({SHOP_NAME})")
+                        await guild.ban(member, reason=f"Invalid topup slips threshold exceeded ({SHOP_NAME})")
                     except discord.HTTPException:
                         pass
                 else:
                     try:
-                        await guild.ban(discord.Object(id=user_id), reason=f"ส่งสลิปไม่ถูกต้องซ้ำครบตามเกณฑ์ ({SHOP_NAME})")
+                        await guild.ban(discord.Object(id=user_id), reason=f"Invalid topup slips threshold exceeded ({SHOP_NAME})")
                     except discord.HTTPException:
                         pass
 
@@ -1161,6 +2693,7 @@ class AngpaoApproveModal(discord.ui.Modal, title="✅ อนุมัติซ�
         async with get_user_lock(self.user_id):
             add_balance(self.user_id, amount_int)
             add_rp(self.user_id, amount_int)
+            record_topup_history(self.user_id, amount_int)
             new_bal = get_balance(self.user_id)
             new_rp = get_rp(self.user_id)
 
@@ -1429,7 +2962,7 @@ class RankInfoSelect(discord.ui.Select):
             discord.SelectOption(label="⭐ ยศ VIP (80 บาท)", description="ดูความสามารถทั้งหมดของยศ VIP", value="rank_vip"),
             discord.SelectOption(label="⚔️ ยศ MASTER (120 บาท)", description="ดูความสามารถทั้งหมดของยศ MASTER", value="rank_master"),
             discord.SelectOption(label="🌾 ยศ FARMER (200 บาท)", description="ดูความสามารถทั้งหมดของยศ FARMER", value="rank_farmer"),
-            discord.SelectOption(label="💠 ยศ EDEN (350 บาท)", description="ดูความสามารถทั้งหมดของยศ EDEN", value="rank_eden"),
+            discord.SelectOption(label="💠 ยศ ELITE (350 บาท)", description="ดูความสามารถทั้งหมดของยศ ELITE", value="rank_elite"),
             discord.SelectOption(label="👑 ยศ LEGEND (450 บาท)", description="ดูความสามารถทั้งหมดของยศ LEGEND", value="rank_legend"),
             discord.SelectOption(label="🌟 ยศ STARLORD (550 บาท)", description="ดูความสามารถทั้งหมดของยศ STARLORD", value="rank_starlord"),
         ]
@@ -1489,57 +3022,6 @@ class RpShopView(discord.ui.View):
         self.add_item(RpShopSelect())
 
 
-class ClaimCodeView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="กดรับโค้ด", style=discord.ButtonStyle.success, emoji="🎟️", custom_id="starblock:claim_gacha_code")
-    async def claim_code(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.message.embeds:
-            return await interaction.response.send_message("❌ ไม่พบข้อมูลโค้ด", ephemeral=True)
-
-        emb = interaction.message.embeds[0]
-        footer_text = emb.footer.text or ""
-        parts = footer_text.split("|")
-        if len(parts) < 2:
-            return await interaction.response.send_message("❌ ข้อมูลโค้ดไม่ถูกต้อง", ephemeral=True)
-
-        owner_id = int(parts[0])
-        code = parts[1].strip()
-
-        if interaction.user.id != owner_id:
-            return await interaction.response.send_message("❌ โค้ดนี้ไม่ใช่ของคุณครับ", ephemeral=True)
-
-        async with get_user_lock(owner_id):
-            row = db.execute("SELECT rewards_text, claimed FROM gacha_codes WHERE code=?", (code,)).fetchone()
-            if not row:
-                return await interaction.response.send_message("❌ ไม่พบโค้ดนี้ในระบบ", ephemeral=True)
-
-            rewards_text, claimed = row
-            if claimed:
-                return await interaction.response.send_message(
-                    f"⚠️ โค้ด **`{code}`** นี้ถูกกดรับไปแล้วครับ",
-                    ephemeral=True,
-                )
-
-            db.execute("UPDATE gacha_codes SET claimed=1 WHERE code=? AND claimed=0", (code,))
-            db.commit()
-
-        emb.color = 0x2ECC71
-        for idx, field in enumerate(emb.fields):
-            if field.name == "🎟️ โค้ดรับของ":
-                emb.set_field_at(idx, name="🎟️ โค้ดรับของ", value=f"```fix\n{code}\n```", inline=False)
-                break
-
-        await interaction.response.edit_message(embed=emb, view=None)
-        await interaction.followup.send(
-            f"✅ **รับโค้ดเรียบร้อยแล้ว!**\n"
-            f"• **โค้ด:** `{code}`\n"
-            f"• **ของรางวัล:** {rewards_text}",
-            ephemeral=True,
-        )
-
-
 async def execute_rp_spin(interaction: discord.Interaction, rolls: int, cost: int):
     user_id = interaction.user.id
     async with get_user_lock(user_id):
@@ -1574,30 +3056,21 @@ async def execute_rp_spin(interaction: discord.Interaction, rolls: int, cost: in
         set_pity(user_id, pity_now)
 
         got = [f"{format_reward_emoji(interaction.client, r)} {r['name']}" for r in all_res if r.get("claimable", True)]
+        summary = ", ".join(got) if got else "ไม่ได้รับไอเทม"
 
-        code = None
-        summary = ""
-        if got:
-            summary = ", ".join(got)
-            code = generate_redeem_code()
-            db.execute(
-                "INSERT INTO gacha_codes (code, user_id, rewards_text, claimed, created_at) VALUES (?, ?, ?, 0, ?)",
-                (code, user_id, summary, time.time()),
-            )
-            db.execute(
-                "INSERT INTO orders (user_id, mc_name, item_name, price, status) VALUES (?, ?, ?, ?, ?)",
-                (user_id, f"CODE:{code}", f"[สุ่ม RP] {summary}", 0, "รอผู้เล่นใช้โค้ดในเกม"),
-            )
-            db.commit()
+        db.execute(
+            "INSERT INTO orders (user_id, mc_name, item_name, price, status) VALUES (?, ?, ?, ?, ?)",
+            (user_id, interaction.user.name, f"[สุ่ม RP] {summary}", 0, "ส่งเข้าตัวในเกมแล้ว"),
+        )
+        db.commit()
 
-            log_ch = interaction.client.get_channel(ORDER_LOG_CHANNEL_ID)
-            if log_ch:
-                log_emb = discord.Embed(title="🎲 บันทึกผลสุ่ม RP (ระบบโค้ด)", color=0x9B59B6)
-                log_emb.add_field(name="👤 ผู้เล่น", value=f"{interaction.user.mention} (`{user_id}`)", inline=False)
-                log_emb.add_field(name="🎟️ โค้ดรับของ", value=f"**`{code}`**", inline=True)
-                log_emb.add_field(name="🎁 ของที่ได้", value=summary, inline=False)
-                log_emb.add_field(name="📌 สถานะ", value="⏳ รอผู้เล่นใช้โค้ดในเกม", inline=True)
-                await log_ch.send(content=f"<@&{ADMIN_ROLE_ID}>", embed=log_emb, view=OrderDoneView())
+        log_ch = interaction.client.get_channel(ORDER_LOG_CHANNEL_ID)
+        if log_ch:
+            log_emb = discord.Embed(title="🎲 บันทึกผลสุ่ม RP (เข้าตัวในเกม)", color=0x9B59B6)
+            log_emb.add_field(name="👤 ผู้เล่น", value=f"{interaction.user.mention} (`{user_id}`)", inline=False)
+            log_emb.add_field(name="🎁 ของที่ได้", value=summary, inline=False)
+            log_emb.add_field(name="📌 สถานะ", value="✅ ส่งเข้าตัวในเกมแล้ว", inline=True)
+            await log_ch.send(content=f"<@&{ADMIN_ROLE_ID}>", embed=log_emb, view=OrderDoneView())
 
     total_stages = len(stages)
     for step_idx, stage_items in enumerate(stages, start=1):
@@ -1648,26 +3121,6 @@ async def execute_rp_spin(interaction: discord.Interaction, rolls: int, cost: in
     )
     done_emb.set_footer(text=f"ข้อความนี้จะหายไปอัตโนมัติใน {int(RESULT_AUTO_DELETE_SECONDS)} วินาที")
     await interaction.edit_original_response(embed=done_emb)
-
-    if code:
-        dm_emb = discord.Embed(
-            title="🎉 ยินดีด้วย คุณได้รับ",
-            description=f"{summary}\n\n{pity_line}\n\nกด **🎟️ กดรับโค้ด** แล้วนำไปใส่ในแชทเกม",
-            color=0x9B59B6,
-        )
-        dm_emb.add_field(name="🎟️ โค้ดรับของ", value="กด **🎟️ กดรับโค้ด**", inline=False)
-        dm_emb.set_footer(text=f"{user_id}|{code}")
-        try:
-            await interaction.user.send(embed=dm_emb, view=ClaimCodeView())
-            done_emb.description = f"{desc}\n📩 ส่งโค้ดไปที่แชทส่วนตัวแล้ว"
-        except discord.HTTPException:
-            done_emb.description = f"{desc}\n🎟️ โค้ด: **`{code}`**"
-        await interaction.edit_original_response(embed=done_emb)
-    else:
-        try:
-            await interaction.user.send(pity_line)
-        except discord.HTTPException:
-            pass
 
     await asyncio.sleep(RESULT_AUTO_DELETE_SECONDS)
     try:
@@ -1759,6 +3212,8 @@ class BuyConfirmModal(discord.ui.Modal, title="🛒 สั่งซื้อส�
             )
             db.commit()
 
+        role_granted, role_status_msg = await grant_discord_rank_role(interaction.guild, user_id, item["id"])
+
         order_log = interaction.client.get_channel(ORDER_LOG_CHANNEL_ID)
         if order_log:
             log_embed = discord.Embed(title="🧾 บันทึกการซื้อสินค้า / ยศ", color=0x5865F2)
@@ -1767,15 +3222,18 @@ class BuyConfirmModal(discord.ui.Modal, title="🛒 สั่งซื้อส�
             log_embed.add_field(name="🎁 รายการที่ซื้อ", value=f"**{item['name']}**", inline=True)
             log_embed.add_field(name="💵 ราคา", value=f"**{item['price']} บาท**", inline=True)
             log_embed.add_field(name="💰 ยอดคงเหลือ", value=f"**{new_bal} บาท**", inline=True)
+            if role_status_msg:
+                log_embed.add_field(name="🏅 ยศในดิสคอร์ด", value=role_status_msg, inline=True)
             log_embed.add_field(name="📌 สถานะ", value="✅ ยืนยันการซื้อแล้ว (รอแอดของ/ยศในเกม)", inline=True)
             log_embed.set_footer(text=f"© {SHOP_NAME} • บันทึกการซื้อสินค้า")
             await order_log.send(content=f"<@&{ADMIN_ROLE_ID}>", embed=log_embed, view=OrderDoneView())
 
+        role_line = f"\n• **สถานะยศดิสคอร์ด:** {role_status_msg}" if role_status_msg else ""
         await interaction.response.send_message(
             f"✅ **ซื้อสำเร็จ!**\n"
             f"• **รายการ:** {item['name']} ({item['price']} บาท)\n"
             f"• **ชื่อในเกม:** `{mc_name_clean}`\n"
-            f"• **ยอดเงินคงเหลือ:** **{new_bal} บาท**\n"
+            f"• **ยอดเงินคงเหลือ:** **{new_bal} บาท**{role_line}\n"
             f"หากเกิดปัญหาโปรดแจ้งปัญหาได้ที่ <#{SUPPORT_CHANNEL_ID}>",
             ephemeral=True,
         )
@@ -1836,12 +3294,27 @@ class ShopView(discord.ui.View):
         self.add_item(build_shop_select(client))
 
 
-class StarblockBot(discord.Client):
+# ==========================================
+# Client & Slash Commands
+# ==========================================
+class StarblockCommandTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.type == discord.InteractionType.application_command and interaction.command is not None:
+            asyncio.create_task(log_command_usage(interaction))
+        return True
+
+
+class StarblockUnifiedBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
+        intents.members = True
+        intents.voice_states = True
         super().__init__(intents=intents, application_id=APP_ID or None)
-        self.tree = app_commands.CommandTree(self)
+        self.tree = StarblockCommandTree(self)
+        self._monthly_task: asyncio.Task[Any] | None = None
+        self._voice_cleaner_task: asyncio.Task[Any] | None = None
+        self._commands_synced = False
 
     async def setup_hook(self):
         self.add_view(TopupView())
@@ -1852,19 +3325,69 @@ class StarblockBot(discord.Client):
         self.add_view(RankInfoView())
         self.add_view(RpShopView())
         self.add_view(RpGachaView())
-        self.add_view(ClaimCodeView())
+        self.add_view(VoiceRoomPanelView())
+        self.add_view(IntroStickyView())
         self.add_dynamic_items(RateButton, ViewReviewsButton)
-        await self.tree.sync()
+
+        self._monthly_task = asyncio.create_task(monthly_top_donator_scheduler(self))
+        self._voice_cleaner_task = asyncio.create_task(empty_voice_room_cleaner(self))
+
+        if not self._commands_synced:
+            await self.tree.sync()
+            self._commands_synced = True
 
     async def on_ready(self):
         self.add_view(ShopView(self))
-        for g in self.guilds:
-            self.tree.copy_global_to(guild=g)
-            await self.tree.sync(guild=g)
-        print(f"✅ ออนไลน์แล้ว: {self.user} (ซิงก์คำสั่งครบ {len(self.guilds)} เซิร์ฟเวอร์)")
+        logger.info("Bot online: %s (guilds=%d)", self.user, len(self.guilds))
+
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ):
+        now = time.time()
+        async with voice_lock:
+            for vc_state in (before, after):
+                if vc_state.channel and vc_state.channel.id in managed_voice_rooms:
+                    if isinstance(vc_state.channel, discord.VoiceChannel):
+                        info = managed_voice_rooms[vc_state.channel.id]
+                        info["empty_since"] = (
+                            None
+                            if count_human_members(vc_state.channel) > 0
+                            else (info.get("empty_since") or now)
+                        )
 
     async def on_message(self, message: discord.Message):
         if message.author.bot:
+            return
+
+        if await handle_anti_spam(self, message):
+            return
+
+        if INTRO_CHANNEL_ID and message.channel.id == INTRO_CHANNEL_ID and not is_admin(message.author):
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+            if isinstance(message.channel, discord.abc.Messageable):
+                try:
+                    await message.channel.send(
+                        f"🪪 {message.author.mention} กรุณากดปุ่ม **กดกรอกแนะนำตัว** ด้านล่างแทนการพิมพ์ข้อความครับ",
+                        delete_after=8,
+                    )
+                except discord.HTTPException:
+                    pass
+                await refresh_sticky_intro_button(self, message.channel)
+
+        if message.content.strip().lower() == "!updatetop":
+            if is_admin(message.author):
+                ok, info_msg = await publish_top_donator_board(self, message.guild, clear_all_old=True)
+                month_tag = get_current_month_tag()
+                if ok:
+                    await message.reply(f"✅ ส่ง Top Donator ({month_tag}) ลงห้อง <#{TOP_DONATOR_CHANNEL_ID}> แล้ว — {info_msg}")
+                else:
+                    await message.reply(info_msg)
             return
 
         ticket_info = active_tickets.get(message.channel.id)
@@ -1887,7 +3410,15 @@ class StarblockBot(discord.Client):
         wait_msg = await message.reply("⏳ กำลังดำเนินการ โปรดรอ 5-10 นาที")
 
         slip_check_channel = self.get_channel(SLIP_CHECK_CHANNEL_ID)
-        if slip_check_channel:
+        if slip_check_channel is None:
+            try:
+                slip_check_channel = await self.fetch_channel(SLIP_CHECK_CHANNEL_ID)
+            except Exception as e:
+                logger.warning("Slip check channel lookup failed (%s): %s", SLIP_CHECK_CHANNEL_ID, e)
+                await wait_msg.edit(content=f"⚠️ ส่งสลิปไม่สำเร็จ: บอทหาห้องตรวจสลิปไม่เจอ (`{e}`)")
+                return
+
+        try:
             check_embed = discord.Embed(title="🧾 รายการสลิป", color=0xFEE75C)
             check_embed.add_field(name="👤 ผู้เติม", value=f"{message.author.mention} (`{message.author.id}`)", inline=False)
             check_embed.add_field(name="🎮 ชื่อในเกม", value=f"**`{mc_name}`**", inline=True)
@@ -1903,14 +3434,144 @@ class StarblockBot(discord.Client):
                 file=file_to_send,
                 view=ApproveSlipView(),
             )
-
-        try:
             await wait_msg.edit(content="⏳ กำลังดำเนินการ โปรดรอ 5-10 นาที")
-        except discord.HTTPException:
-            pass
+        except Exception as e:
+            logger.warning("Failed to forward slip to check channel: %s", e)
+            await wait_msg.edit(content=f"⚠️ บอทส่งสลิปเข้าห้องตรวจสลิปไม่ได้ (เช็กสิทธิ์บอทในห้องตรวจสลิป): `{e}`")
 
 
-bot = StarblockBot()
+bot = StarblockUnifiedBot()
+
+
+@bot.tree.command(name="give_money", description="เสก/เพิ่มยอดเงิน (บาท) ให้ผู้เล่น (เฉพาะทีมงาน)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(member="ผู้เล่นที่ต้องการเสกเงิน", amount="จำนวนเงิน (บาท)")
+async def give_money(interaction: discord.Interaction, member: discord.Member, amount: int):
+    if not is_admin(interaction.user):
+        await interaction.response.send_message("❌ เฉพาะทีมงาน/แอดมินเท่านั้นที่ใช้คำสั่งนี้ได้ครับ", ephemeral=True)
+        return
+    if amount <= 0:
+        await interaction.response.send_message("❌ กรุณาระบุจำนวนเงินที่มากกว่า 0 ครับ", ephemeral=True)
+        return
+
+    async with get_user_lock(member.id):
+        add_balance(member.id, amount)
+        new_bal = get_balance(member.id)
+
+    await interaction.response.send_message(
+        f"✅ เสกเงินให้ {member.mention} จำนวน **+{amount:,} บาท** แล้ว (ยอดคงเหลือ: **{new_bal:,} บาท**)",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="give_rp", description="เสก/เพิ่มพ้อย (RP) ให้ผู้เล่น (เฉพาะทีมงาน)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(member="ผู้เล่นที่ต้องการเสกพ้อย", amount="จำนวนพ้อย (RP)")
+async def give_rp(interaction: discord.Interaction, member: discord.Member, amount: int):
+    if not is_admin(interaction.user):
+        await interaction.response.send_message("❌ เฉพาะทีมงาน/แอดมินเท่านั้นที่ใช้คำสั่งนี้ได้ครับ", ephemeral=True)
+        return
+    if amount <= 0:
+        await interaction.response.send_message("❌ กรุณาระบุจำนวนพ้อยที่มากกว่า 0 ครับ", ephemeral=True)
+        return
+
+    async with get_user_lock(member.id):
+        add_rp(member.id, amount)
+        new_rp = get_rp(member.id)
+
+    await interaction.response.send_message(
+        f"✅ เสกพ้อยให้ {member.mention} จำนวน **+{amount:,} RP** แล้ว (RP คงเหลือ: **{new_rp:,} RP**)",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="updatetop", description="แปะโปรไฟล์ ชื่อ ยอดสะสม และเหรียญอันดับ 1, 2, 3 ทับ template.gif")
+@app_commands.default_permissions(administrator=True)
+async def updatetop_cmd(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        await interaction.response.send_message("❌ เฉพาะแอดมินเท่านั้นที่ใช้คำสั่งนี้ได้ครับ", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    ok, info_msg = await publish_top_donator_board(interaction.client, interaction.guild, clear_all_old=True)
+    month_tag = get_current_month_tag()
+    if ok:
+        await interaction.followup.send(
+            f"✅ ส่ง Top Donator ({month_tag}) ลงห้อง <#{TOP_DONATOR_CHANNEL_ID}> แล้ว — {info_msg}",
+            ephemeral=True,
+        )
+    else:
+        await interaction.followup.send(info_msg, ephemeral=True)
+
+
+@bot.tree.command(name="reset_money", description="ล้างยอดเงิน (บาท) ของผู้เล่นที่ระบุ")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    member="ผู้เล่นที่ต้องการล้างยอดเงิน",
+    clear_top_donator="ล้างยอดสะสม Top Donator เดือนนี้ด้วยหรือไม่ (ค่าเริ่มต้น: ไม่ล้าง)",
+)
+async def reset_money(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    clear_top_donator: bool = False,
+):
+    if not is_admin(interaction.user):
+        await interaction.response.send_message("❌ เฉพาะแอดมินเท่านั้นที่ใช้คำสั่งนี้ได้ครับ", ephemeral=True)
+        return
+
+    async with get_user_lock(member.id):
+        old_bal = get_balance(member.id)
+        set_balance(member.id, 0)
+        if clear_top_donator:
+            reset_user_topup_history(member.id, get_current_month_key())
+
+    extra = " (รวมถึงล้างยอดสะสม Top Donator เดือนนี้แล้ว)" if clear_top_donator else ""
+    await interaction.response.send_message(
+        f"✅ ล้างยอดเงินของ {member.mention} เรียบร้อยแล้ว (เดิม **{old_bal} บาท** -> **0 บาท**){extra}",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="reset_rp", description="ล้างพ้อย (RP) ของผู้เล่นที่ระบุ")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(member="ผู้เล่นที่ต้องการล้างพ้อย (RP)")
+async def reset_rp(interaction: discord.Interaction, member: discord.Member):
+    if not is_admin(interaction.user):
+        await interaction.response.send_message("❌ เฉพาะแอดมินเท่านั้นที่ใช้คำสั่งนี้ได้ครับ", ephemeral=True)
+        return
+
+    async with get_user_lock(member.id):
+        old_rp = get_rp(member.id)
+        set_rp(member.id, 0)
+
+    await interaction.response.send_message(
+        f"✅ ล้างพ้อย (RP) ของ {member.mention} เรียบร้อยแล้ว (เดิม **{old_rp} RP** -> **0 RP**)",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="reset_all_wallet", description="ล้างทั้งเงิน (บาท), พ้อย (RP) และยอด Top Donator ของผู้เล่นที่ระบุ")
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(member="ผู้เล่นที่ต้องการล้างข้อมูลทั้งหมด")
+async def reset_all_wallet(interaction: discord.Interaction, member: discord.Member):
+    if not is_admin(interaction.user):
+        await interaction.response.send_message("❌ เฉพาะแอดมินเท่านั้นที่ใช้คำสั่งนี้ได้ครับ", ephemeral=True)
+        return
+
+    async with get_user_lock(member.id):
+        old_bal = get_balance(member.id)
+        old_rp = get_rp(member.id)
+        set_balance(member.id, 0)
+        set_rp(member.id, 0)
+        reset_user_topup_history(member.id, get_current_month_key())
+
+    await interaction.response.send_message(
+        f"✅ ล้างข้อมูลกระเป๋าทั้งหมดของ {member.mention} เรียบร้อยแล้ว\n"
+        f"• **เงิน:** {old_bal} บาท -> **0 บาท**\n"
+        f"• **พ้อย:** {old_rp} RP -> **0 RP**\n"
+        f"• **ยอดสะสม Top Donator เดือนนี้:** รีเซ็ตเป็น **0** แล้ว",
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="reviewboard", description="Post or refresh your staff review board (one board per staff)")
@@ -2032,36 +3693,79 @@ async def setup_shop(interaction: discord.Interaction):
 async def setup_gacha(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     ch = interaction.client.get_channel(GACHA_CHANNEL_ID) or interaction.channel
-    e_book = format_reward_emoji(interaction.client, RP_REWARDS[8])
-    e_nether = format_reward_emoji(interaction.client, RP_REWARDS[7])
-    e_netherite = format_reward_emoji(interaction.client, RP_REWARDS[9])
+    e_book = format_reward_emoji(interaction.client, RP_REWARDS[9])
+    e_nether = format_reward_emoji(interaction.client, RP_REWARDS[8])
+    e_netherite = format_reward_emoji(interaction.client, RP_REWARDS[7])
     e_reroll = format_reward_emoji(interaction.client, RP_REWARDS[6])
     e_charm = format_reward_emoji(interaction.client, RP_REWARDS[5])
     e_money = format_reward_emoji(interaction.client, RP_REWARDS[4])
-    e_level = format_reward_emoji(interaction.client, RP_REWARDS[3])
-    e_elytra = format_reward_emoji(interaction.client, RP_REWARDS[2])
-    e_diamond = format_reward_emoji(interaction.client, RP_REWARDS[1])
+    e_elytra = format_reward_emoji(interaction.client, RP_REWARDS[3])
+    e_diamond = format_reward_emoji(interaction.client, RP_REWARDS[2])
+    e_level = format_reward_emoji(interaction.client, RP_REWARDS[1])
     e_salt = format_reward_emoji(interaction.client, RP_REWARDS[0])
 
     emb = discord.Embed(
         title=f"🎁 {SHOP_NAME} — สุ่มของ RP",
         description=(
             "**🏆 อันดับของรางวัล**\n"
-            f"1. {e_book} **สมุด 3x3 เวล 3** (1 เล่ม)\n"
-            f"2. {e_nether} **เนเธอร์สตาร์** (1 อัน)\n"
-            f"3. {e_netherite} **เนเธอร์ไรท์** (3 ก้อน)\n"
-            f"4. {e_reroll} **หมุนได้อีกรอบ**\n"
-            f"5. {e_charm} **เครื่องราง** (1 อัน)\n"
-            f"6. {e_money} **เงินสตาร์** (1,000)\n"
-            f"7. {e_level} **level 10**\n"
-            f"8. {e_elytra} **ปีก Elytra** (1 อัน)\n"
-            f"9. {e_diamond} **เพชร** (5 อัน)\n"
-            f"10. {e_salt} **เกลือ**"
+            f"1. {e_book} **สมุด 3x3** (1.5%)\n"
+            f"2. {e_nether} **เนเธอร์สตาร์** (1.5%)\n"
+            f"3. {e_netherite} **เนเธอร์ไรท์** (3.0%)\n"
+            f"4. {e_reroll} **หมุนได้อีกรอบ** (3.0%)\n"
+            f"5. {e_charm} **เครื่องราง** (3.0%)\n"
+            f"6. {e_money} **เงินสตาร์** (8.0%)\n"
+            f"7. {e_elytra} **ปีก Elytra** (14.0%)\n"
+            f"8. {e_diamond} **เพชร** (15.0%)\n"
+            f"9. {e_level} **Level 10** (16.0%)\n"
+            f"10. {e_salt} **เกลือ** (35.0%)"
         ),
         color=0x9B59B6,
     )
     await ch.send(embed=emb, view=RpGachaView())
     await interaction.followup.send(f"✅ ส่งแผงสุ่ม RP ไปที่ {ch.mention} แล้วครับ", ephemeral=True)
 
+
+@bot.tree.command(name="setup_voice", description="ส่งแผงเลือกโหมดสร้าง Voice Channel")
+async def setup_voice(interaction: discord.Interaction):
+    panel_ch = interaction.client.get_channel(VOICE_PANEL_CHANNEL_ID) or interaction.channel
+    if not isinstance(panel_ch, discord.abc.Messageable):
+        await interaction.response.send_message("❌ ไม่พบห้องสำหรับส่งแผงครับ", delete_after=ROOM_NOTICE_DELETE_SECONDS)
+        return
+
+    embed = discord.Embed(
+        title="🎙️ สร้างห้องพูดคุย (Voice Channel)",
+        description=(
+            "เลือกโหมดการสร้างห้องจากเมนูด้านล่าง:\n"
+            "• **1. อยู่คนเดียว** — เข้าได้เฉพาะคุณ\n"
+            "• **2. กำหนดเพื่อนเข้าได้** — เลือกเพื่อนให้เข้าได้\n"
+            "• **3. ล็อกเป็นส่วนตัว** — ล็อกไว้ก่อน\n"
+            "• **4. เปิดให้คนเข้าทั้งดิส** — เข้าได้ทุกคน\n\n"
+            f"📌 สร้างได้สูงสุด **{MAX_VOICE_ROOMS_PER_USER} ห้อง/บัญชี** และถ้าไม่มีคนอยู่ครบ **1 ชม.** ระบบจะลบห้องให้อัตโนมัติ"
+        ),
+        color=0x5865F2,
+    )
+    await panel_ch.send(embed=embed, view=VoiceRoomPanelView())
+    await interaction.response.send_message(
+        f"✅ ส่งแผงสร้างห้องเสียงไปที่ {panel_ch.mention} แล้วครับ",
+        delete_after=ROOM_NOTICE_DELETE_SECONDS,
+    )
+
+
+@bot.tree.command(name="setup_intro", description="ส่งปุ่มแนะนำตัวผู้เล่น (ปักล่างสุดของห้องตลอดเวลา)")
+async def setup_intro(interaction: discord.Interaction):
+    intro_ch = interaction.client.get_channel(INTRO_CHANNEL_ID) or interaction.channel
+    if not isinstance(intro_ch, discord.abc.Messageable):
+        await interaction.response.send_message("❌ ไม่พบห้องแนะนำตัวครับ", delete_after=10)
+        return
+
+    await refresh_sticky_intro_button(interaction.client, intro_ch)
+    await interaction.response.send_message(
+        f"✅ ส่งปุ่มแนะนำตัวไปที่ {intro_ch.mention} เรียบร้อยแล้วครับ",
+        delete_after=10,
+    )
+
+
+if not TOKEN:
+    raise RuntimeError("Missing TOKEN environment variable.")
 
 bot.run(TOKEN)
