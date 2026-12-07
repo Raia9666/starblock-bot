@@ -115,7 +115,7 @@ RANK_ROLE_IDS: dict[str, int] = {
     "rank_starlord": 1578286400560701471,
 }
 
-DOWNLOAD_DIR = "/storage/emulated/0/Download"
+DOWNLOAD_DIR = "."
 TEMPLATE_PATH = os.path.join(DOWNLOAD_DIR, "template.gif")
 OUTPUT_PATH = os.path.join(DOWNLOAD_DIR, "result.gif")
 
@@ -167,6 +167,8 @@ THAI_FONT_CANDIDATES = [
     os.path.join(DOWNLOAD_DIR, "NotoSansThai-Bold.ttf"),
     os.path.join(DOWNLOAD_DIR, "Sarabun-Bold.ttf"),
     os.path.join(DOWNLOAD_DIR, "thai_font.ttf"),
+    "/usr/share/fonts/truetype/noto/NotoSansThai-Bold.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansThai-Bold.ttf",
     "/system/fonts/NotoSansThai-Bold.ttf",
     "/system/fonts/NotoSansThai-Regular.ttf",
     "/system/fonts/NotoSansThaiUI-Bold.ttf",
@@ -174,6 +176,8 @@ THAI_FONT_CANDIDATES = [
 
 LATIN_FONT_CANDIDATES = [
     os.path.join(DOWNLOAD_DIR, "Kanit-Bold.ttf"),
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
     "/system/fonts/Roboto-Bold.ttf",
     "/system/fonts/Roboto-Regular.ttf",
     "/system/fonts/DroidSans-Bold.ttf",
@@ -1155,7 +1159,6 @@ async def handle_anti_spam(client: discord.Client, message: discord.Message) -> 
 
     user_spam_strikes[key] += 1
     strike = user_spam_strikes[key]
-    reason_label = "พิมพ์ข้อความรัวเกินกำหนด" if is_flood else "ส่งข้อความซ้ำถี่เกินกำหนด"
 
     if strike >= MAX_SPAM_STRIKES_BEFORE_BAN:
         user_spam_strikes.pop(key, None)
@@ -1651,7 +1654,7 @@ def build_review_cards_embeds(
             description="ยังไม่มีรีวิวสำหรับทีมงานคนนี้",
             color=COLORS[0],
         )
-        empty_embed.set_footer(text=f"หน้า 1/1 • ทั้งหมด 0 รีวิว")
+        empty_embed.set_footer(text="หน้า 1/1 • ทั้งหมด 0 รีวิว")
         return [empty_embed], 1
 
     start = safe_page * per_page
@@ -3212,7 +3215,7 @@ class BuyConfirmModal(discord.ui.Modal, title="🛒 สั่งซื้อส�
             )
             db.commit()
 
-        role_granted, role_status_msg = await grant_discord_rank_role(interaction.guild, user_id, item["id"])
+        _, role_status_msg = await grant_discord_rank_role(interaction.guild, user_id, item["id"])
 
         order_log = interaction.client.get_channel(ORDER_LOG_CHANNEL_ID)
         if order_log:
