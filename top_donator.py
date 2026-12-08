@@ -28,8 +28,8 @@ DB_PATH = BASE_DIR / "top_donator_test.db"
 OUTPUT_PATH = BASE_DIR / "result.gif"
 
 MAX_DISCORD_GIF_BYTES = 10 * 1024 * 1024
-MAX_GIF_WIDTH = 480
-MAX_GIF_FRAMES = 24
+MAX_GIF_WIDTH = 640
+MAX_GIF_FRAMES = 45
 
 # ==========================================
 # จุดแก้เหรียญอันดับรวม (คง 5, 5 ไว้ตามที่ตั้ง)
@@ -46,7 +46,7 @@ RANK1_BADGE_OFFSET_Y = 0
 # ==========================================
 # จุดขยับตัวอักษร (ชื่อ + ยอดเงิน) ขึ้น/ลง (ค่าลบ = เลื่อนขึ้น, ค่าบวก = เลื่อนลง)
 # ==========================================
-TEXT_OFFSET_Y = 0
+TEXT_OFFSET_Y = 0  # <-- ปรับเพิ่มได้อีกถ้าอยากขยับทั้งชื่อและยอดเงินขึ้น/ลง (เช่น -5, +5)
 
 TEMPLATE_CANDIDATES = [
     str(BASE_DIR / "template.gif"),
@@ -101,6 +101,7 @@ RANK_BADGE_THEME = {
 }
 
 VISUAL_SLOTS = [
+    # ขยับ name_y และ amt_y ขึ้นนิดนึงให้อยู่กลางกรอบไม่โดนขอบล่าง
     {"rank_target": 2, "x": 0.21, "y": 0.48, "name_y": 0.710, "amt_y": 0.760},
     {"rank_target": 1, "x": 0.50, "y": 0.47, "name_y": 0.708, "amt_y": 0.758},
     {"rank_target": 3, "x": 0.79, "y": 0.48, "name_y": 0.708, "amt_y": 0.758},
@@ -369,7 +370,7 @@ def make_circular_avatar(avatar_bytes: bytes | None, size: int) -> Image.Image:
     if avatar_bytes:
         try:
             with Image.open(BytesIO(avatar_bytes)) as av:
-                av_rgba = av.convert("RGBA").resize((size, size), Image.Resampling.BILINEAR)
+                av_rgba = av.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
         except Exception:
             av_rgba = Image.new("RGBA", (size, size), (45, 50, 72, 255))
     else:
@@ -508,37 +509,43 @@ def _render_leaderboard_gif_sync(template_path: str, rank_entries: dict[int, dic
                 target_w, target_h = orig_w, orig_h
 
             top_layer = build_top_overlay(target_w, target_h, rank_entries)
-            sampled_frames: list[tuple[Image.Image, int]] = []
+            raw_frames: list[tuple[Image.Image, int]] = []
             default_dur = int(src_gif.info.get("duration", 80) or 80)
 
-            total_frames = max(1, int(getattr(src_gif, "n_frames", 1) or 1))
-            step = max(1.0, total_frames / float(MAX_GIF_FRAMES))
-            next_pick = 0.0
-            acc_dur = 0
+            for frame in ImageSequence.Iterator(src_gif):
+                duration = max(20, int(frame.info.get("duration", default_dur) or default_dur))
+                rgba_frame = frame.convert("RGBA")
+                if (rgba_frame.width, rgba_frame.height) != (target_w, target_h):
+                    rgba_frame = rgba_frame.resize((target_w, target_h), Image.Resampling.BILINEAR)
+                raw_frames.append((Image.alpha_composite(rgba_frame, top_layer).convert("RGB"), duration))
 
-            for idx, frame in enumerate(ImageSequence.Iterator(src_gif)):
-                dur = max(20, int(frame.info.get("duration", default_dur) or default_dur))
-                acc_dur += dur
-                if idx + 1 >= int(next_pick) and len(sampled_frames) < MAX_GIF_FRAMES:
-                    rgba_frame = frame.convert("RGBA")
-                    if (rgba_frame.width, rgba_frame.height) != (target_w, target_h):
-                        rgba_frame = rgba_frame.resize((target_w, target_h), Image.Resampling.NEAREST)
-                    composited = Image.alpha_composite(rgba_frame, top_layer).convert("P", palette=Image.Palette.ADAPTIVE, colors=128)
-                    sampled_frames.append((composited, max(40, acc_dur)))
-                    acc_dur = 0
-                    next_pick += step
+        if not raw_frames:
+            return False, "template.gif ไม่มีเฟรมภาพ"
 
-            if not sampled_frames:
-                return False, "template.gif ไม่มีเฟรมภาพ"
+        if len(raw_frames) > MAX_GIF_FRAMES:
+            step = len(raw_frames) / float(MAX_GIF_FRAMES)
+            sampled: list[tuple[Image.Image, int]] = []
+            idx_f = 0.0
+            while int(idx_f) < len(raw_frames) and len(sampled) < MAX_GIF_FRAMES:
+                start_i = int(idx_f)
+                next_i = min(len(raw_frames), int(idx_f + step))
+                seg_dur = sum(raw_frames[k][1] for k in range(start_i, max(start_i + 1, next_i)))
+                sampled.append((raw_frames[start_i][0], max(40, seg_dur)))
+                idx_f += step
+            frames_to_save = sampled
+        else:
+            frames_to_save = raw_frames
 
-        sampled_frames[0][0].save(
+        images = [img.copy() for img, _ in frames_to_save]
+        durations = [dur for _, dur in frames_to_save]
+        images[0].save(
             str(OUTPUT_PATH),
             save_all=True,
-            append_images=[img for img, _ in sampled_frames[1:]],
-            duration=[dur for _, dur in sampled_frames],
+            append_images=images[1:],
+            duration=durations,
             loop=0,
             disposal=2,
-            optimize=False,
+            optimize=True,
         )
         return True, "เรนเดอร์สำเร็จ"
     except Exception as exc:
@@ -658,62 +665,61 @@ async def send_command_log(client: discord.Client, user: discord.abc.User, comma
     await _send_to_channel(client, COMMAND_LOG_CHANNEL_ID, embed)
 
 
-async def _get_single_rank_entry(
-    client: discord.Client,
-    guild: discord.Guild | None,
-    idx: int,
-    user_id: int,
-    total_amt: int,
-) -> tuple[int, dict[str, Any]]:
-    target_user: discord.User | discord.Member | None = guild.get_member(user_id) if guild else None
-    if target_user is None:
-        target_user = client.get_user(user_id)
-    if target_user is None:
-        try:
-            target_user = await client.fetch_user(user_id)
-        except discord.HTTPException:
-            target_user = None
-
-    av_bytes: bytes | None = None
-    if target_user is not None:
-        try:
-            av_bytes = await target_user.display_avatar.with_size(128).read()
-        except Exception:
-            av_bytes = None
-
-    raw_disp = target_user.display_name if target_user else f"User {user_id}"
-    clean_name = sanitize_display_name(raw_disp, fallback=f"User {user_id}")
-
-    return idx, {
-        "name": clean_name,
-        "amount_text": f"{total_amt:,} บาท",
-        "avatar_bytes": av_bytes,
-    }
-
-
 async def fetch_rank_entries(
     client: discord.Client,
     guild: discord.Guild | None,
     top_entries: list[tuple[int, int]],
 ):
-    tasks = [
-        _get_single_rank_entry(client, guild, idx, user_id, total_amt)
-        for idx, (user_id, total_amt) in enumerate(top_entries[:3], start=1)
-    ]
-    results = await asyncio.gather(*tasks)
-    return dict(results)
+    rank_entries: dict[int, dict[str, Any]] = {}
+    for idx, (user_id, total_amt) in enumerate(top_entries[:3], start=1):
+        target_user: discord.User | discord.Member | None = guild.get_member(user_id) if guild else None
+        if target_user is None:
+            target_user = client.get_user(user_id)
+        if target_user is None:
+            try:
+                target_user = await client.fetch_user(user_id)
+            except discord.HTTPException:
+                target_user = None
+
+        av_bytes: bytes | None = None
+        if target_user is not None:
+            try:
+                av_bytes = await target_user.display_avatar.with_size(256).read()
+            except Exception:
+                av_bytes = None
+
+        raw_disp = target_user.display_name if target_user else f"User {user_id}"
+        clean_name = sanitize_display_name(raw_disp, fallback=f"User {user_id}")
+
+        rank_entries[idx] = {
+            "name": clean_name,
+            "amount_text": f"{total_amt:,} บาท",
+            "avatar_bytes": av_bytes,
+        }
+    return rank_entries
 
 
 async def clear_old_top_donator_messages(
     client: discord.Client,
     channel: discord.abc.Messageable,
-    clear_all_old: bool = False,
+    clear_all_old: bool = True,
 ):
     last_id = get_bot_state("top_donator_last_msg_id", "")
     if last_id.isdigit():
         try:
-            msg = await channel.fetch_message(int(last_id))
-            await msg.delete()
+            await (await channel.fetch_message(int(last_id))).delete()
+        except Exception:
+            pass
+
+    if clear_all_old and hasattr(channel, "history"):
+        try:
+            async for msg in channel.history(limit=25):
+                if client.user and msg.author.id == client.user.id:
+                    if "TOP DONATOR" in (msg.content or "") or msg.attachments:
+                        try:
+                            await msg.delete()
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -721,7 +727,7 @@ async def clear_old_top_donator_messages(
 async def publish_top_donator_board(
     client: discord.Client,
     guild: discord.Guild | None = None,
-    clear_all_old: bool = False,
+    clear_all_old: bool = True,
 ):
     async with top_board_lock:
         template_path = find_template_path()
@@ -771,7 +777,7 @@ async def monthly_top_donator_scheduler(client: discord.Client):
             month_key = now.strftime("%Y-%m")
             if now.day == last_day and now.hour == 23 and now.minute >= 55:
                 if get_bot_state("top_donator_auto_month", "") != month_key:
-                    ok, _ = await publish_top_donator_board(client, clear_all_old=False)
+                    ok, _ = await publish_top_donator_board(client, clear_all_old=True)
                     if ok:
                         set_bot_state("top_donator_auto_month", month_key)
         except Exception:
@@ -796,11 +802,9 @@ def register_top_donator_commands(tree: app_commands.CommandTree) -> None:
 
         await interaction.response.defer(ephemeral=True)
         total_month = record_topup_history(member.id, amount)
-        await asyncio.gather(
-            send_topup_log(interaction.client, member, interaction.user, amount, total_month),
-            send_command_log(interaction.client, interaction.user, f"/addtop member:{member.id} amount:{amount}"),
-        )
-        ok, msg = await publish_top_donator_board(interaction.client, interaction.guild, clear_all_old=False)
+        await send_topup_log(interaction.client, member, interaction.user, amount, total_month)
+        await send_command_log(interaction.client, interaction.user, f"/addtop member:{member.id} amount:{amount}")
+        ok, msg = await publish_top_donator_board(interaction.client, interaction.guild, clear_all_old=True)
         await interaction.followup.send(
             f"✅ เพิ่มยอดให้ {member.mention} **+{amount:,} บาท** (รวมเดือนนี้ {total_month:,} บาท)\n"
             f"🧾 ส่งบันทึกการเติมเข้า <#{TOPUP_LOG_CHANNEL_ID}> แล้ว | {'✅' if ok else '⚠️'} {msg}",
@@ -814,10 +818,8 @@ def register_top_donator_commands(tree: app_commands.CommandTree) -> None:
             await interaction.response.send_message("เฉพาะแอดมิน", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
-        _, (ok, msg) = await asyncio.gather(
-            send_command_log(interaction.client, interaction.user, "/updatetop"),
-            publish_top_donator_board(interaction.client, interaction.guild, clear_all_old=False),
-        )
+        await send_command_log(interaction.client, interaction.user, "/updatetop")
+        ok, msg = await publish_top_donator_board(interaction.client, interaction.guild, clear_all_old=True)
         await interaction.followup.send(f"{'✅' if ok else '⚠️'} {msg}", ephemeral=True)
 
 
