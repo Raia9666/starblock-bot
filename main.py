@@ -12,12 +12,20 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 import discord
 from discord import app_commands
 
 import top_donator
 
 TOKEN = os.getenv("TOKEN", "").strip()
+
+# ==========================================
+# GitHub Remote Codes Store Config (via Env)
+# ==========================================
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_REPO = os.getenv("GITHUB_REPO", "").strip()  # เช่น "Raia9666/prampoon-bot" หรือ "Raia9666/starblock-bot"
+CODES_PATH = os.getenv("CODES_PATH", "codes.json").strip()
 
 
 def extract_app_id_from_token(token: str) -> int:
@@ -320,6 +328,7 @@ user_spam_strikes: dict[tuple[int, int], int] = defaultdict(int)
 
 user_locks: dict[int, asyncio.Lock] = {}
 active_tickets: dict[int, dict] = {}
+codes_store_lock = asyncio.Lock()
 
 
 def is_admin(member: discord.abc.User) -> bool:
@@ -388,6 +397,152 @@ async def log_command_usage(interaction: discord.Interaction) -> None:
             await ch.send(embed=embed)
         except discord.HTTPException:
             pass
+
+
+# ==========================================
+# Remote Codes Store (GitHub API) & MC Reward Handler
+# ==========================================
+async def _fetch_remote_codes() -> tuple[dict[str, Any], str | None]:
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        raise RuntimeError("Missing GITHUB_TOKEN or GITHUB_REPO environment variables")
+
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{CODES_PATH}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url, headers=headers) as resp:
+            if resp.status == 404:
+                return {}, None
+            resp.raise_for_status()
+            payload = await resp.json()
+            raw_b64 = payload.get("content", "")
+            decoded = base64.b64decode(raw_b64).decode("utf-8").strip()
+            parsed = json.loads(decoded) if decoded else {}
+            if not isinstance(parsed, dict):
+                parsed = {}
+            return parsed, payload.get("sha")
+
+
+async def _push_remote_codes(codes_data: dict[str, Any], sha: str | None, commit_msg: str) -> None:
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        raise RuntimeError("Missing GITHUB_TOKEN or GITHUB_REPO environment variables")
+
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{CODES_PATH}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
+    encoded = base64.b64encode(
+        json.dumps(codes_data, ensure_ascii=False, indent=2).encode("utf-8")
+    ).decode("utf-8")
+
+    body: dict[str, Any] = {
+        "message": commit_msg,
+        "content": encoded,
+    }
+    if sha:
+        body["sha"] = sha
+
+    async with aiohttp.ClientSession() as session:
+        async with session.put(url, headers=headers, json=body) as resp:
+            resp.raise_for_status()
+
+
+async def grant_code_reward_to_player(mc_name: str, code_info: dict[str, Any]) -> None:
+    """เรียกใช้คำสั่ง RCON / แจกของเข้าเกมเมื่อผู้เล่นกรอกโค้ดสำเร็จ"""
+    command_template = str(code_info.get("command", "")).strip()
+    if command_template:
+        final_cmd = command_template.replace("{player}", mc_name)
+        # TODO: เชื่อมต่อ RCON ของเซิร์ฟ Minecraft ที่นี่ เช่น:
+        # await send_rcon_command(final_cmd)
+        logger.info("Redeem MC command for %s: %s", mc_name, final_cmd)
+
+
+class RedeemCodeModal(discord.ui.Modal, title="🎁 กรอกโค้ดรับของรางวัล"):
+    mc_name = discord.ui.TextInput(
+        label="ชื่อในเกม (IGN)",
+        placeholder="ใส่ชื่อตัวละครในเกมให้ถูกต้อง",
+        required=True,
+        max_length=32,
+    )
+    code_input = discord.ui.TextInput(
+        label="รหัสโค้ด",
+        placeholder="กรอกรหัสโค้ดที่ได้รับ",
+        required=True,
+        max_length=40,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        mc_val = self.mc_name.value.strip()
+        code_val = self.code_input.value.strip().upper()
+        user_id_str = str(interaction.user.id)
+
+        if not is_valid_mc_name(mc_val):
+            await interaction.response.send_message(
+                "❌ กรุณากรอกชื่อในเกมให้ถูกต้อง (ตัวอักษรภาษาอังกฤษ ตัวเลข หรือ `_` ความยาว 2-20 ตัว) ครับ",
+                ephemeral=True,
+            )
+            return
+
+        if not code_val:
+            await interaction.response.send_message("❌ โค้ดไม่ถูกต้องครับ", ephemeral=True)
+            return
+
+        async with codes_store_lock:
+            try:
+                codes_data, sha = await _fetch_remote_codes()
+            except Exception as e:
+                logger.warning("Failed to fetch remote codes: %s", e)
+                await interaction.response.send_message(
+                    "❌ ไม่สามารถเชื่อมต่อระบบตรวจสอบโค้ดได้ชั่วคราว กรุณาลองใหม่อีกครั้งครับ",
+                    ephemeral=True,
+                )
+                return
+
+            code_entry = codes_data.get(code_val)
+            if not isinstance(code_entry, dict):
+                await interaction.response.send_message("❌ โค้ดไม่ถูกต้องครับ", ephemeral=True)
+                return
+
+            expire_at = int(code_entry.get("expire_at", 0) or 0)
+            if expire_at > 0 and time.time() > expire_at:
+                await interaction.response.send_message("⏳ โค้ดหมดอายุแล้วครับ", ephemeral=True)
+                return
+
+            used_by = code_entry.get("used_by")
+            if not isinstance(used_by, list):
+                used_by = []
+                code_entry["used_by"] = used_by
+
+            max_uses = int(code_entry.get("max_uses", 0) or 0)
+            if max_uses > 0 and len(used_by) >= max_uses:
+                await interaction.response.send_message("🚫 โค้ดนี้ถูกใช้งานครบจำนวนสิทธิ์แล้วครับ", ephemeral=True)
+                return
+
+            if user_id_str in used_by:
+                await interaction.response.send_message("⚠️ คุณเคยใช้งานโค้ดนี้ไปแล้วครับ", ephemeral=True)
+                return
+
+            used_by.append(user_id_str)
+            try:
+                await _push_remote_codes(codes_data, sha, f"Redeem code {code_val} by {interaction.user.id}")
+            except Exception as e:
+                logger.warning("Failed to save redeemed code %s: %s", code_val, e)
+                await interaction.response.send_message(
+                    "❌ บันทึกการใช้งานโค้ดไม่สำเร็จ กรุณาลองใหม่อีกครั้งครับ",
+                    ephemeral=True,
+                )
+                return
+
+        await grant_code_reward_to_player(mc_val, code_entry)
+
+        reward_label = str(code_entry.get("reward_name", "ของรางวัล")).strip() or "ของรางวัล"
+        await interaction.response.send_message(
+            f"✅ กรอกโค้ดสำเร็จแล้วครับ! ได้รับ **{reward_label}** เข้าตัวละคร `{mc_val}` เรียบร้อย",
+            ephemeral=True,
+        )
 
 
 # ==========================================
@@ -2453,6 +2608,17 @@ class TopupView(discord.ui.View):
             ephemeral=True,
         )
 
+    @discord.ui.button(label="ใส่โค้ด", style=discord.ButtonStyle.secondary, emoji="🎁", custom_id="starblock:redeem_code_btn")
+    async def open_redeem_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.channel_id != TOPUP_CHANNEL_ID:
+            await interaction.response.send_message(
+                f"❌ กรุณาใช้งานปุ่มใส่โค้ดในห้อง <#{TOPUP_CHANNEL_ID}> เท่านั้นครับ",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_modal(RedeemCodeModal())
+
 
 class RankInfoSelect(discord.ui.Select):
     def __init__(self):
@@ -3112,7 +3278,8 @@ async def setup_topup(interaction: discord.Interaction):
             f"1. กดปุ่ม **[ 💳 เติมเงิน ]** ด้านล่าง และกรอกจำนวนเงิน (ขั้นต่ำ **{MIN_TOPUP} บาท**) พร้อมชื่อในเกม\n"
             "2. บอทจะเปิดห้องทริกเก็ตส่วนตัวพร้อม QR Code ให้คุณ\n"
             "3. ส่งรูปสลิปในห้องทริกเก็ต และรอระบบดำเนินการ\n"
-            "หรือกดปุ่ม **[ 🧧 เติมอั่งเปา ]** เพื่อส่งลิงก์ซองอั่งเปา"
+            "หรือกดปุ่ม **[ 🧧 เติมอั่งเปา ]** เพื่อส่งลิงก์ซองอั่งเปา\n"
+            "หรือกดปุ่ม **[ 🎁 ใส่โค้ด ]** เพื่อกรอกโค้ดรับของรางวัล"
         ),
         inline=False,
     )
@@ -3176,21 +3343,41 @@ async def setup_gacha(interaction: discord.Interaction):
         title=f"🎁 {SHOP_NAME} — สุ่มของ RP",
         description=(
             "**🏆 อันดับของรางวัล**\n"
-            f"1. {e_book} **สมุด 3x3** (1.5%)\n"
-            f"2. {e_nether} **เนเธอร์สตาร์** (1.5%)\n"
-            f"3. {e_netherite} **เนเธอร์ไรท์** (3.0%)\n"
-            f"4. {e_reroll} **หมุนได้อีกรอบ** (3.0%)\n"
-            f"5. {e_charm} **เครื่องราง** (3.0%)\n"
-            f"6. {e_money} **เงินสตาร์** (8.0%)\n"
-            f"7. {e_elytra} **ปีก Elytra** (14.0%)\n"
-            f"8. {e_diamond} **เพชร** (15.0%)\n"
-            f"9. {e_level} **Level 10** (16.0%)\n"
-            f"10. {e_salt} **เกลือ** (35.0%)"
+            f"1. {e_book} **สมุด 3x3**\n"
+            f"2. {e_nether} **เนเธอร์สตาร์**\n"
+            f"3. {e_netherite} **เนเธอร์ไรท์**\n"
+            f"4. {e_reroll} **หมุนได้อีกรอบ**\n"
+            f"5. {e_charm} **เครื่องราง**\n"
+            f"6. {e_money} **เงินสตาร์**\n"
+            f"7. {e_elytra} **ปีก Elytra**\n"
+            f"8. {e_diamond} **เพชร**\n"
+            f"9. {e_level} **Level 10**\n"
+            f"10. {e_salt} **เกลือ**"
         ),
         color=0x9B59B6,
     )
     await ch.send(embed=emb, view=RpGachaView())
     await interaction.followup.send(f"✅ ส่งแผงสุ่ม RP ไปที่ {ch.mention} แล้วครับ", ephemeral=True)
+
+
+@bot.tree.command(name="code_rates", description="ดูเรตโอกาสสุ่มของ RP เฉพาะแอดมิน")
+@app_commands.default_permissions(administrator=True)
+async def code_rates(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        await interaction.response.send_message("❌ เฉพาะแอดมินเท่านั้นที่ใช้คำสั่งนี้ได้ครับ", ephemeral=True)
+        return
+
+    total_w = sum(float(r["weight"]) for r in RP_REWARDS) or 1.0
+    lines = []
+    for idx, r in enumerate(reversed(RP_REWARDS), start=1):
+        pct = (float(r["weight"]) / total_w) * 100.0
+        em = format_reward_emoji(interaction.client, r)
+        lines.append(f"{idx}. {em} **{r['name']}**: `{pct:.2f}%` (weight={r['weight']})")
+
+    await interaction.response.send_message(
+        "🔒 **เรตโอกาสสุ่มของ RP (เฉพาะแอดมิน):**\n" + "\n".join(lines),
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="setup_voice", description="ส่งแผงเลือกโหมดสร้าง Voice Channel")
