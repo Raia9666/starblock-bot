@@ -15,6 +15,8 @@ from typing import Any
 import discord
 from discord import app_commands
 
+import top_donator
+
 TOKEN = os.getenv("TOKEN", "").strip()
 
 
@@ -49,6 +51,11 @@ ADMIN_ROLE_ID = 1578049931627724800
 
 VOICE_PANEL_CHANNEL_ID = 1579602941747269632
 VOICE_CATEGORY_ID = 1571818751576506369
+PROTECTED_VOICE_CHANNEL_IDS: frozenset[int] = frozenset({
+    1571819155085201449,
+    1571819233237803089,
+    1579602941747269632,
+})
 VOICE_LOG_CHANNEL_ID = 0
 ROOM_NOTICE_DELETE_SECONDS = 10
 MAX_VOICE_ROOMS_PER_USER = 2
@@ -302,7 +309,7 @@ managed_voice_rooms: dict[int, dict[str, Any]] = {}
 pending_voice_setup: dict[int, dict[str, Any]] = {}
 voice_lock = asyncio.Lock()
 
-pending_intro_data: dict[int, dict[str, str]] = {}
+pending_intro_data: dict[int, dict[str, Any]] = {}
 sticky_intro_message_id: int | None = None
 sticky_intro_lock = asyncio.Lock()
 
@@ -386,7 +393,24 @@ async def log_command_usage(interaction: discord.Interaction) -> None:
 # ==========================================
 # Intro Sticky Panel, Modal, Select & Role Assignment
 # ==========================================
-async def refresh_sticky_intro_button(client: discord.Client, channel: discord.abc.Messageable | None = None) -> None:
+async def _cleanup_old_intro_options_msg(user_id: int) -> None:
+    data = pending_intro_data.get(user_id)
+    if not isinstance(data, dict):
+        return
+    old_msg = data.get("picker_message")
+    data["picker_message"] = None
+    if old_msg is not None and hasattr(old_msg, "delete"):
+        try:
+            await old_msg.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+
+async def refresh_sticky_intro_button(
+    client: discord.Client,
+    channel: discord.abc.Messageable | None = None,
+    delete_current_msg: discord.Message | None = None,
+) -> None:
     global sticky_intro_message_id
 
     target_ch = channel
@@ -404,13 +428,36 @@ async def refresh_sticky_intro_button(client: discord.Client, channel: discord.a
         return
 
     async with sticky_intro_lock:
+        if delete_current_msg is not None:
+            try:
+                await delete_current_msg.delete()
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
+
         if sticky_intro_message_id is not None:
             try:
                 old_msg = await target_ch.fetch_message(sticky_intro_message_id)
                 await old_msg.delete()
-            except discord.HTTPException:
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 pass
             sticky_intro_message_id = None
+
+        if client.user and hasattr(target_ch, "history"):
+            try:
+                async for msg in target_ch.history(limit=20):
+                    if msg.author.id == client.user.id and msg.components:
+                        has_intro_btn = any(
+                            getattr(comp, "custom_id", None) == "intro_panel:open_modal"
+                            for row in msg.components
+                            for comp in getattr(row, "children", [])
+                        )
+                        if has_intro_btn:
+                            try:
+                                await msg.delete()
+                            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                                pass
+            except (discord.Forbidden, discord.HTTPException):
+                pass
 
         embed = discord.Embed(
             title="🪪 แนะนำตัวผู้เล่น — 『 Starblocktown 』",
@@ -455,7 +502,13 @@ class IntroFormModal(discord.ui.Modal, title="🪪 แบบฟอร์มแ�
         max_length=250,
     )
 
+    def __init__(self, source_message: discord.Message | None = None):
+        super().__init__()
+        self.source_message = source_message
+
     async def on_submit(self, interaction: discord.Interaction):
+        await _cleanup_old_intro_options_msg(interaction.user.id)
+
         pending_intro_data[interaction.user.id] = {
             "nickname": self.nickname.value.strip(),
             "ign": self.ign.value.strip(),
@@ -464,6 +517,7 @@ class IntroFormModal(discord.ui.Modal, title="🪪 แบบฟอร์มแ�
             "day_group": "everyday",
             "time_slot": "18_24",
             "gender": "male",
+            "picker_message": None,
         }
         try:
             await interaction.response.send_message(
@@ -471,8 +525,21 @@ class IntroFormModal(discord.ui.Modal, title="🪪 แบบฟอร์มแ�
                 view=IntroOptionsAndGenderView(interaction.user.id),
                 ephemeral=True,
             )
+            try:
+                picker_msg = await interaction.original_response()
+                if interaction.user.id in pending_intro_data:
+                    pending_intro_data[interaction.user.id]["picker_message"] = picker_msg
+            except discord.HTTPException:
+                pass
         except discord.NotFound:
             pass
+
+        if isinstance(interaction.channel, discord.abc.Messageable):
+            await refresh_sticky_intro_button(
+                interaction.client,
+                interaction.channel,
+                delete_current_msg=self.source_message,
+            )
 
 
 class IntroDaySelect(discord.ui.Select):
@@ -627,15 +694,9 @@ class IntroOptionsAndGenderView(discord.ui.View):
         await intro_ch.send(embed=embed)
         await refresh_sticky_intro_button(interaction.client, intro_ch)
 
-        for item in self.children:
-            if isinstance(item, discord.ui.Button):
-                item.disabled = True
         try:
-            await interaction.edit_original_response(
-                content=f"✅ ส่งการ์ดแนะนำตัวและรับยศ **{cfg['emoji']} {cfg['label']}** แล้วครับ ({schedule_line})",
-                view=self,
-            )
-        except discord.NotFound:
+            await interaction.delete_original_response()
+        except discord.HTTPException:
             pass
 
     @discord.ui.button(label="ชาย", style=discord.ButtonStyle.primary, emoji="👨", row=2)
@@ -663,7 +724,7 @@ class IntroStickyView(discord.ui.View):
     )
     async def open_intro_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
         try:
-            await interaction.response.send_modal(IntroFormModal())
+            await interaction.response.send_modal(IntroFormModal(source_message=interaction.message))
         except discord.NotFound:
             pass
 
@@ -717,6 +778,34 @@ def build_voice_overwrites(
             )
 
     return overwrites
+
+
+async def sync_managed_voice_rooms(client: discord.Client, now: float | None = None) -> None:
+    current_time = time.time() if now is None else now
+    async with voice_lock:
+        for guild in client.guilds:
+            for vc in guild.voice_channels:
+                if vc.id in PROTECTED_VOICE_CHANNEL_IDS:
+                    managed_voice_rooms.pop(vc.id, None)
+                    continue
+                if VOICE_CATEGORY_ID and vc.category_id != VOICE_CATEGORY_ID:
+                    continue
+
+                is_empty = count_human_members(vc) == 0
+                existing = managed_voice_rooms.get(vc.id)
+                if existing is None:
+                    managed_voice_rooms[vc.id] = {
+                        "owner_id": 0,
+                        "mode": "scanned",
+                        "empty_since": current_time if is_empty else None,
+                        "created_at": current_time,
+                    }
+                else:
+                    if is_empty:
+                        if existing.get("empty_since") is None:
+                            existing["empty_since"] = current_time
+                    else:
+                        existing["empty_since"] = None
 
 
 async def create_voice_room_for_user(
@@ -919,13 +1008,19 @@ class VoiceRoomPanelView(discord.ui.View):
 
 async def empty_voice_room_cleaner(client: discord.Client) -> None:
     await client.wait_until_ready()
+    await sync_managed_voice_rooms(client)
     while not client.is_closed():
         try:
             now = time.time()
+            await sync_managed_voice_rooms(client, now=now)
             to_delete: list[int] = []
 
             async with voice_lock:
                 for channel_id, info in list(managed_voice_rooms.items()):
+                    if channel_id in PROTECTED_VOICE_CHANNEL_IDS:
+                        managed_voice_rooms.pop(channel_id, None)
+                        continue
+
                     ch = client.get_channel(channel_id)
                     if ch is None:
                         try:
@@ -940,6 +1035,9 @@ async def empty_voice_room_cleaner(client: discord.Client) -> None:
                         managed_voice_rooms.pop(channel_id, None)
                         continue
 
+                    if VOICE_CATEGORY_ID and ch.category_id != VOICE_CATEGORY_ID:
+                        continue
+
                     if count_human_members(ch) == 0:
                         if info.get("empty_since") is None:
                             info["empty_since"] = now
@@ -951,7 +1049,7 @@ async def empty_voice_room_cleaner(client: discord.Client) -> None:
                 for channel_id in to_delete:
                     managed_voice_rooms.pop(channel_id, None)
                     ch = client.get_channel(channel_id)
-                    if isinstance(ch, discord.VoiceChannel):
+                    if isinstance(ch, discord.VoiceChannel) and ch.id not in PROTECTED_VOICE_CHANNEL_IDS:
                         room_title = ch.name
                         try:
                             await ch.delete(reason="Auto-delete empty voice channel after 1 hour")
@@ -2728,6 +2826,8 @@ class StarblockUnifiedBot(discord.Client):
         self.add_view(IntroStickyView())
         self.add_dynamic_items(RateButton, ViewReviewsButton)
 
+        top_donator.setup_top_donator(self, self.tree)
+
         self._voice_cleaner_task = asyncio.create_task(empty_voice_room_cleaner(self))
 
         if not self._commands_synced:
@@ -2736,6 +2836,7 @@ class StarblockUnifiedBot(discord.Client):
 
     async def on_ready(self):
         self.add_view(ShopView(self))
+        await sync_managed_voice_rooms(self)
         logger.info("Bot online: %s (guilds=%d)", self.user, len(self.guilds))
 
     async def on_voice_state_update(
@@ -2747,9 +2848,19 @@ class StarblockUnifiedBot(discord.Client):
         now = time.time()
         async with voice_lock:
             for vc_state in (before, after):
-                if vc_state.channel and vc_state.channel.id in managed_voice_rooms:
+                if vc_state.channel and vc_state.channel.id not in PROTECTED_VOICE_CHANNEL_IDS:
                     if isinstance(vc_state.channel, discord.VoiceChannel):
-                        info = managed_voice_rooms[vc_state.channel.id]
+                        if VOICE_CATEGORY_ID and vc_state.channel.category_id != VOICE_CATEGORY_ID:
+                            continue
+                        info = managed_voice_rooms.setdefault(
+                            vc_state.channel.id,
+                            {
+                                "owner_id": 0,
+                                "mode": "scanned",
+                                "empty_since": None,
+                                "created_at": now,
+                            },
+                        )
                         info["empty_since"] = (
                             None
                             if count_human_members(vc_state.channel) > 0
