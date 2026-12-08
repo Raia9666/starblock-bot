@@ -46,7 +46,7 @@ RANK1_BADGE_OFFSET_Y = 0
 # ==========================================
 # จุดขยับตัวอักษร (ชื่อ + ยอดเงิน) ขึ้น/ลง (ค่าลบ = เลื่อนขึ้น, ค่าบวก = เลื่อนลง)
 # ==========================================
-TEXT_OFFSET_Y = 0  # <-- ปรับเพิ่มได้อีกถ้าอยากขยับทั้งชื่อและยอดเงินขึ้น/ลง (เช่น -5, +5)
+TEXT_OFFSET_Y = 0
 
 TEMPLATE_CANDIDATES = [
     str(BASE_DIR / "template.gif"),
@@ -101,7 +101,6 @@ RANK_BADGE_THEME = {
 }
 
 VISUAL_SLOTS = [
-    # ขยับ name_y และ amt_y ขึ้นนิดนึงให้อยู่กลางกรอบไม่โดนขอบล่าง
     {"rank_target": 2, "x": 0.21, "y": 0.48, "name_y": 0.710, "amt_y": 0.760},
     {"rank_target": 1, "x": 0.50, "y": 0.47, "name_y": 0.708, "amt_y": 0.758},
     {"rank_target": 3, "x": 0.79, "y": 0.48, "name_y": 0.708, "amt_y": 0.758},
@@ -135,11 +134,6 @@ LATIN_FONT_CANDIDATES = [
     "/system/fonts/DroidSans-Bold.ttf",
     "/system/fonts/DroidSans.ttf",
 ]
-
-THAI_COMBINING_MARKS = frozenset({
-    "\u0E31", "\u0E34", "\u0E35", "\u0E36", "\u0E37", "\u0E38", "\u0E39", "\u0E3A",
-    "\u0E47", "\u0E48", "\u0E49", "\u0E4A", "\u0E4B", "\u0E4C", "\u0E4D", "\u0E4E",
-})
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-8s | %(message)s")
 logger = logging.getLogger("top_donator")
@@ -212,39 +206,24 @@ def _is_thai_char(ch: str) -> bool:
     return 0x0E00 <= ord(ch) <= 0x0E7F
 
 
-def _is_emoji_or_symbol_junk(ch: str) -> bool:
+def _is_thai_mark_or_vowel_above_below(ch: str) -> bool:
+    return ch in (
+        "\u0E31", "\u0E34", "\u0E35", "\u0E36", "\u0E37", "\u0E38", "\u0E39", "\u0E3A",
+        "\u0E47", "\u0E48", "\u0E49", "\u0E4A", "\u0E4B", "\u0E4C", "\u0E4D", "\u0E4E",
+    )
+
+
+def _is_junk_char(ch: str) -> bool:
     code = ord(ch)
-    if code in (0xFE0E, 0xFE0F, 0x200D, 0x20E3):
+    if code in (0xFE0E, 0xFE0F, 0x200D, 0x20E3, 0x02DA):
         return True
     if 0x1F000 <= code <= 0x1FAFF:
         return True
     if 0x2600 <= code <= 0x27BF:
         return True
+    if not (_is_thai_char(ch) or ch.isalnum() or ch in " ._-"):
+        return True
     return False
-
-
-def _font_supports_char(font: ImageFont.FreeTypeFont | ImageFont.ImageFont, ch: str) -> bool:
-    if _is_emoji_or_symbol_junk(ch):
-        return False
-    if ch == " ":
-        return True
-    if not isinstance(font, ImageFont.FreeTypeFont):
-        return ch.isascii() and ch.isprintable()
-    try:
-        if font.getmask(ch).size == (0, 0):
-            return False
-        missing_box = font.getbbox("\uFFFD")
-        ch_box = font.getbbox(ch)
-        if missing_box and ch_box and ch != "\uFFFD":
-            mw = max(0, int(missing_box[2] - missing_box[0]))
-            mh = max(0, int(missing_box[3] - missing_box[1]))
-            cw = max(0, int(ch_box[2] - ch_box[0]))
-            ch_h = max(0, int(ch_box[3] - ch_box[1]))
-            if mw > 0 and mh > 0 and abs(cw - mw) <= 1 and abs(ch_h - mh) <= 1:
-                return False
-        return True
-    except Exception:
-        return False
 
 
 def sanitize_display_name(raw_name: str, fallback: str = "Player") -> str:
@@ -252,62 +231,44 @@ def sanitize_display_name(raw_name: str, fallback: str = "Player") -> str:
     if not text:
         return fallback
 
-    _ensure_fonts_ready()
-    probe_font = _get_font_for_script(True, 24) if _thai_font_path else _get_font_for_script(False, 24)
-    latin_probe = _get_font_for_script(False, 24)
+    cleaned = "".join(ch for ch in text if not _is_junk_char(ch))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-")
+    return cleaned or fallback
 
-    cleaned_chars: list[str] = []
-    for ch in text:
-        if ch in THAI_COMBINING_MARKS:
-            if cleaned_chars and _is_thai_char(cleaned_chars[-1]) and _font_supports_char(probe_font, ch):
-                cleaned_chars.append(ch)
-            continue
 
-        if _is_thai_char(ch):
-            if _font_supports_char(probe_font, ch):
-                cleaned_chars.append(ch)
-        elif ch == " " or ch.isalnum() or ch in "._-":
-            target_f = latin_probe if latin_probe else probe_font
-            if _font_supports_char(target_f, ch):
-                cleaned_chars.append(ch)
-
-    result = re.sub(r"\s+", " ", "".join(cleaned_chars)).strip(" ._-")
-    return result or fallback
+def _measure_text(text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> int:
+    if not text:
+        return 0
+    try:
+        bbox = font.getbbox(text)
+        if bbox:
+            w = int(bbox[2] - bbox[0])
+            if w > 0:
+                return w
+    except Exception:
+        pass
+    try:
+        return max(0, int(font.getlength(text)))
+    except Exception:
+        return len(text) * 10
 
 
 def _build_runs(text: str, size: int) -> tuple[int, list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]]]:
     runs: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont]] = []
-    total_w = 0
     for ch in text:
-        if ch in THAI_COMBINING_MARKS:
-            f = _get_font_for_script(True, size)
-            if runs and runs[-1][1] == f:
-                runs[-1] = (runs[-1][0] + ch, f)
-            else:
-                runs.append((ch, f))
+        if _is_junk_char(ch):
             continue
-
-        is_th = _is_thai_char(ch)
-        f = _get_font_for_script(is_th, size)
-        if not _font_supports_char(f, ch):
-            alt_f = _get_font_for_script(not is_th, size)
-            if _font_supports_char(alt_f, ch):
-                f = alt_f
-            else:
-                continue
-
-        bbox = f.getbbox(ch)
-        adv = max(0, int(bbox[2] - bbox[0])) if bbox else 0
-        if adv == 0 and ch == " ":
-            adv = max(4, size // 3)
-        elif adv == 0:
-            adv = max(6, size // 2)
+        if _is_thai_mark_or_vowel_above_below(ch):
+            f = _get_font_for_script(True, size)
+        else:
+            f = _get_font_for_script(_is_thai_char(ch), size)
 
         if runs and runs[-1][1] == f:
             runs[-1] = (runs[-1][0] + ch, f)
         else:
             runs.append((ch, f))
-        total_w += adv
+
+    total_w = sum(_measure_text(seg, f) for seg, f in runs)
     return total_w, runs
 
 
@@ -345,15 +306,10 @@ def _draw_mixed_center(
 ):
     if not runs:
         return
-    total_w = 0
-    for seg, f in runs:
-        bbox = f.getbbox(seg)
-        total_w += max(0, int(bbox[2] - bbox[0])) if bbox else 0
-
+    total_w = sum(_measure_text(seg, f) for seg, f in runs)
     cur_x = cx - total_w / 2.0
     for seg, f in runs:
-        bbox = f.getbbox(seg)
-        seg_w = max(0, int(bbox[2] - bbox[0])) if bbox else 0
+        seg_w = _measure_text(seg, f)
         for dx in range(-outline_w, outline_w + 1):
             for dy in range(-outline_w, outline_w + 1):
                 if dx != 0 or dy != 0:
