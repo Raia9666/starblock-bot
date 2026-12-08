@@ -215,15 +215,15 @@ def _is_thai_mark_or_vowel_above_below(ch: str) -> bool:
 
 def _is_junk_char(ch: str) -> bool:
     code = ord(ch)
+    if _is_thai_char(ch):
+        return False
+    if ch.isascii() and (ch.isalnum() or ch == " "):
+        return False
     if code in (0xFE0E, 0xFE0F, 0x200D, 0x20E3, 0x02DA):
         return True
-    if 0x1F000 <= code <= 0x1FAFF:
+    if 0x1F000 <= code <= 0x1FAFF or 0x2600 <= code <= 0x27BF:
         return True
-    if 0x2600 <= code <= 0x27BF:
-        return True
-    if not (_is_thai_char(ch) or ch.isalnum() or ch in " ._-"):
-        return True
-    return False
+    return True
 
 
 def sanitize_display_name(raw_name: str, fallback: str = "Player") -> str:
@@ -232,7 +232,7 @@ def sanitize_display_name(raw_name: str, fallback: str = "Player") -> str:
         return fallback
 
     cleaned = "".join(ch for ch in text if not _is_junk_char(ch))
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned or fallback
 
 
@@ -283,7 +283,7 @@ def _fit_mixed_runs(text: str, max_width: int, start_size: int, min_size: int = 
 
     trimmed = clean
     while len(trimmed) > 1:
-        trimmed = trimmed[:-1].rstrip(" ._-")
+        trimmed = trimmed[:-1].strip()
         if not trimmed:
             break
         cand = trimmed + "…"
