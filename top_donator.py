@@ -23,6 +23,20 @@ TOPUP_LOG_CHANNEL_ID = 1577719763851939901    # ห้องบันทึก�
 COMMAND_LOG_CHANNEL_ID = 1571820453180211260  # ห้องบันทึกคำสั่ง
 ADMIN_ROLE_ID = 1578049931627724800
 
+# ==========================================
+# ตั้งค่ายศสำหรับคัดกรองคนติดอันดับ Top Donator
+# ==========================================
+EXCLUDED_TOP_ROLE_IDS: set[int] = {
+    1571831158566817822,
+    1571831874559418428,
+    1571833501873995817,
+    1571833880195895387,
+}
+
+ALLOWED_TOP_ROLE_IDS: set[int] = {
+    1571834617080709130,
+}
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "top_donator_test.db"
 OUTPUT_PATH = BASE_DIR / "result.gif"
@@ -153,6 +167,19 @@ def is_top_admin(member: discord.abc.User) -> bool:
     if ADMIN_ROLE_ID and member.get_role(ADMIN_ROLE_ID) is not None:
         return True
     return False
+
+
+def is_eligible_top_member(member: discord.Member | None) -> bool:
+    if member is None or member.bot:
+        return False
+    role_ids = {r.id for r in member.roles}
+    # ห้ามติดอันดับหากมียศใดยศหนึ่งในรายการที่ถูกตัดออก
+    if role_ids & EXCLUDED_TOP_ROLE_IDS:
+        return False
+    # ต้องมียศที่อนุญาตให้ติดอันดับอย่างน้อย 1 ยศ
+    if ALLOWED_TOP_ROLE_IDS and not (role_ids & ALLOWED_TOP_ROLE_IDS):
+        return False
+    return True
 
 
 def _find_first_font(candidates: list[str], sample_ch: str) -> str | None:
@@ -562,15 +589,14 @@ def record_topup_history(user_id: int, amount: int) -> int:
     return int(row[0]) if row else int(amount)
 
 
-def get_monthly_top_donators(month_key: str, limit: int = 3) -> list[tuple[int, int]]:
+def get_monthly_top_candidates(month_key: str) -> list[tuple[int, int]]:
     rows = db.execute(
         "SELECT user_id, SUM(amount) AS total_amt "
         "FROM topup_history "
         "WHERE month_key = ? AND amount > 0 "
         "GROUP BY user_id "
-        "ORDER BY total_amt DESC, user_id ASC "
-        "LIMIT ?",
-        (month_key, limit),
+        "ORDER BY total_amt DESC, user_id ASC",
+        (month_key,),
     ).fetchall()
     return [(int(r[0]), int(r[1])) for r in rows if r[1] and int(r[1]) > 0]
 
@@ -621,37 +647,65 @@ async def send_command_log(client: discord.Client, user: discord.abc.User, comma
     await _send_to_channel(client, COMMAND_LOG_CHANNEL_ID, embed)
 
 
+async def _resolve_guild_member(
+    client: discord.Client,
+    guild: discord.Guild | None,
+    user_id: int,
+) -> discord.Member | None:
+    if guild is not None:
+        m = guild.get_member(user_id)
+        if m is not None:
+            return m
+        try:
+            return await guild.fetch_member(user_id)
+        except discord.HTTPException:
+            return None
+
+    for g in client.guilds:
+        m = g.get_member(user_id)
+        if m is not None:
+            return m
+        try:
+            return await g.fetch_member(user_id)
+        except discord.HTTPException:
+            continue
+    return None
+
+
 async def fetch_rank_entries(
     client: discord.Client,
     guild: discord.Guild | None,
-    top_entries: list[tuple[int, int]],
+    candidates: list[tuple[int, int]],
+    limit: int = 3,
 ):
     rank_entries: dict[int, dict[str, Any]] = {}
-    for idx, (user_id, total_amt) in enumerate(top_entries[:3], start=1):
-        target_user: discord.User | discord.Member | None = guild.get_member(user_id) if guild else None
-        if target_user is None:
-            target_user = client.get_user(user_id)
-        if target_user is None:
-            try:
-                target_user = await client.fetch_user(user_id)
-            except discord.HTTPException:
-                target_user = None
+    picked = 0
 
+    for user_id, total_amt in candidates:
+        if picked >= limit:
+            break
+
+        member = await _resolve_guild_member(client, guild, user_id)
+        if not is_eligible_top_member(member):
+            continue
+
+        picked += 1
         av_bytes: bytes | None = None
-        if target_user is not None:
+        if member is not None:
             try:
-                av_bytes = await target_user.display_avatar.with_size(256).read()
+                av_bytes = await member.display_avatar.with_size(256).read()
             except Exception:
                 av_bytes = None
 
-        raw_disp = target_user.display_name if target_user else f"User {user_id}"
+        raw_disp = member.display_name if member else f"User {user_id}"
         clean_name = sanitize_display_name(raw_disp, fallback=f"User {user_id}")
 
-        rank_entries[idx] = {
+        rank_entries[picked] = {
             "name": clean_name,
             "amount_text": f"{total_amt:,} บาท",
             "avatar_bytes": av_bytes,
         }
+
     return rank_entries
 
 
@@ -703,7 +757,12 @@ async def publish_top_donator_board(
         month_key = get_current_month_key()
         month_tag = get_current_month_tag()
         target_guild = guild or (top_channel.guild if hasattr(top_channel, "guild") else None)
-        rank_entries = await fetch_rank_entries(client, target_guild, get_monthly_top_donators(month_key, limit=3))
+        rank_entries = await fetch_rank_entries(
+            client,
+            target_guild,
+            get_monthly_top_candidates(month_key),
+            limit=3,
+        )
         rendered, render_msg = await asyncio.to_thread(_render_leaderboard_gif_sync, template_path, rank_entries)
 
         if not rendered:
@@ -761,8 +820,9 @@ def register_top_donator_commands(tree: app_commands.CommandTree) -> None:
         await send_topup_log(interaction.client, member, interaction.user, amount, total_month)
         await send_command_log(interaction.client, interaction.user, f"/addtop member:{member.id} amount:{amount}")
         ok, msg = await publish_top_donator_board(interaction.client, interaction.guild, clear_all_old=True)
+        eligible_note = "" if is_eligible_top_member(member) else " (หมายเหตุ: คนนี้ยศไม่อยู่ในเกณฑ์ติดอันดับ Top แต่บันทึกยอดให้แล้ว)"
         await interaction.followup.send(
-            f"✅ เพิ่มยอดให้ {member.mention} **+{amount:,} บาท** (รวมเดือนนี้ {total_month:,} บาท)\n"
+            f"✅ เพิ่มยอดให้ {member.mention} **+{amount:,} บาท** (รวมเดือนนี้ {total_month:,} บาท){eligible_note}\n"
             f"🧾 ส่งบันทึกการเติมเข้า <#{TOPUP_LOG_CHANNEL_ID}> แล้ว | {'✅' if ok else '⚠️'} {msg}",
             ephemeral=True,
         )
